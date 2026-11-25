@@ -6,6 +6,7 @@ from django.db import transaction
 from django.db.models import Sum, Q, ProtectedError
 from django.http import HttpRequest
 from ninja import Router, Schema
+from ninja.errors import HttpError
 from django.utils import timezone
 from .errors import ApiError
 from ..models import (
@@ -28,6 +29,8 @@ from ..services.tasin import (
     generate_organization_backup
 )
 from ..services import finance as fin
+from ..services import sms_alpha
+from ..models import SmsLog
 from ..services.files.attachments import profile_map, NO_PHOTO
 from .tasin_auth import tasin_auth
 from ..services import garage as garage_svc
@@ -1448,6 +1451,7 @@ def create_duty(request, org_id: int, payload: DutyIn):
         total_amount=total,
         status=payload.status
     )
+    sms_alpha.schedule_duty_sms(d.pk)   # one test SMS per new duty, after commit; edits never reach this line
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 def _duty_conflicts(org, payload, vehicle, driver, exclude_pk=None):
@@ -2123,6 +2127,77 @@ def update_company_settings(request, org_id: int, payload: CompanyProfileIn):
     profile.timezone = payload.timezone.strip()
     profile.save()
     return {'success': True, 'companyName': profile.company_name}
+
+# ─── SMS (Alpha SMS, test-only phase) ────────────────────────────────────────
+
+class SmsConfigIn(Schema):
+    api_key: str = ''
+    test_recipient: str = ''
+    test_mode: bool = True
+
+
+def _sms_blocked(b):
+    raise HttpError(422, b.message)
+
+
+@router.get('/orgs/{org_id}/tasin-settings/sms')
+def get_sms_config(request, org_id: int):
+    return sms_alpha.view(sms_alpha.get_config(_get_org(request, org_id)))
+
+
+@router.put('/orgs/{org_id}/tasin-settings/sms')
+def save_sms_config(request, org_id: int, payload: SmsConfigIn):
+    org = _get_org(request, org_id)
+    cfg = sms_alpha.get_config(org)
+    number = ''
+    if payload.test_recipient.strip():
+        number = sms_alpha.normalize_number(payload.test_recipient)
+        if not number:
+            raise HttpError(422, 'Enter a valid Bangladesh mobile number, for example 01712345678.')
+    cfg.test_recipient = number
+    cfg.test_mode = payload.test_mode
+    if payload.api_key.strip():
+        cfg.api_key_enc = sms_alpha.encrypt_key(payload.api_key.strip())   # stored encrypted; never returned
+    cfg.updated_by = request.user
+    cfg.save()
+    return sms_alpha.view(cfg)
+
+
+@router.post('/orgs/{org_id}/tasin-settings/sms/check')
+def check_sms_connection(request, org_id: int):
+    try:
+        return sms_alpha.check_connection(_get_org(request, org_id), request.user)
+    except sms_alpha.SmsBlocked as b:
+        _sms_blocked(b)
+
+
+@router.post('/orgs/{org_id}/tasin-settings/sms/test')
+def send_test_sms(request, org_id: int):
+    org = _get_org(request, org_id)
+    try:
+        row = sms_alpha.send_test(org, request.user)
+    except sms_alpha.SmsBlocked as b:
+        _sms_blocked(b)
+    return {'config': sms_alpha.view(sms_alpha.get_config(org)), 'sms': next(h for h in sms_alpha.history(org, 5) if h['id'] == row.pk)}
+
+
+@router.get('/orgs/{org_id}/tasin-settings/sms/history')
+def sms_history(request, org_id: int):
+    return sms_alpha.history(_get_org(request, org_id))
+
+
+@router.post('/orgs/{org_id}/tasin-settings/sms/history/{log_id}/refresh')
+def refresh_sms_status(request, org_id: int, log_id: int):
+    org = _get_org(request, org_id)
+    row = SmsLog.objects.filter(pk=log_id, organization=org).first()
+    if not row:
+        raise HttpError(404, 'SMS record not found')
+    try:
+        sms_alpha.refresh_delivery(row)
+    except sms_alpha.SmsBlocked as b:
+        _sms_blocked(b)
+    return next(h for h in sms_alpha.history(org, 200) if h['id'] == row.pk)
+
 
 # ─── MODULE 15: RBAC & USER MANAGEMENT ────────────────────────────────────────
 
