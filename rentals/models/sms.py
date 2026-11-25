@@ -14,7 +14,21 @@ class SmsConfig(models.Model):
     provider = models.CharField(max_length=20, default='alpha')
     api_key_enc = models.TextField(blank=True, default='')
     test_recipient = models.CharField(max_length=20, blank=True, default='')
-    test_mode = models.BooleanField(default=True)
+    class Mode(models.TextChoices):
+        DISABLED = 'disabled', 'Disabled'
+        TEST = 'test', 'Test'
+        LIVE = 'live', 'Live recipients'
+
+    enabled = models.BooleanField(default=False)                      # master switch
+    mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.DISABLED)
+    sender_id = models.CharField(max_length=20, blank=True, default='')   # only an approved Sender ID; blank means none is sent
+    notify_client_booking = models.BooleanField(default=True)
+    notify_driver_assignment = models.BooleanField(default=True)
+    client_template = models.TextField(blank=True, default='')        # blank = built-in default
+    driver_template = models.TextField(blank=True, default='')
+    live_confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    live_confirmed_at = models.DateTimeField(null=True, blank=True)
+    last_balance = models.CharField(max_length=30, blank=True, default='')
     max_requests = models.PositiveIntegerField(default=HARD_REQUEST_CAP)
     requests_used = models.PositiveIntegerField(default=0)
     last_check_at = models.DateTimeField(null=True, blank=True)
@@ -34,10 +48,15 @@ class SmsLog(models.Model):
         SKIPPED = 'skipped', 'Not sent'
 
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='sms_logs')
-    event = models.CharField(max_length=20)                      # duty_created | test
+    event = models.CharField(max_length=20)                      # client_booking | driver_assignment | test | duty_created (phase-one rows)
+    recipient_type = models.CharField(max_length=10, blank=True, default='')   # client | driver | test
+    recipient_name = models.CharField(max_length=180, blank=True, default='')
+    intended_number = models.CharField(max_length=32, blank=True, default='')  # the registered number (as stored) the message is about
+    mode = models.CharField(max_length=10, blank=True, default='')             # test | live: how the destination was chosen
+    dedupe_key = models.CharField(max_length=80, blank=True, default='')       # one decision per business event
     duty = models.ForeignKey(Duty, null=True, blank=True, on_delete=models.SET_NULL, related_name='sms_logs')
     duty_code = models.CharField(max_length=32, blank=True, default='')
-    recipient = models.CharField(max_length=20, blank=True, default='')
+    recipient = models.CharField(max_length=20, blank=True, default='')       # the number the request was actually sent to
     message = models.TextField(blank=True, default='')
     state = models.CharField(max_length=10, choices=State.choices, default=State.QUEUED)
     counted = models.BooleanField(default=False)                 # an API request was actually attempted
@@ -55,6 +74,7 @@ class SmsLog(models.Model):
     class Meta:
         ordering = ['-created_at', '-id']
         constraints = [
-            # one SMS decision per duty per event: a refresh, an edit or a double submit can never send a second one
-            models.UniqueConstraint(fields=['duty', 'event'], condition=Q(duty__isnull=False), name='sms_one_per_duty_event'),
+            # one decision per business event (client_booking:<duty>, driver_assignment:<duty>:<driver>): a refresh, an edit
+            # or a concurrent double submit can never produce a second SMS
+            models.UniqueConstraint(fields=['dedupe_key'], condition=~Q(dedupe_key=''), name='sms_one_per_event_key'),
         ]

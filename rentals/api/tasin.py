@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 from datetime import date, datetime
 from typing import Literal, Optional, List, Dict, Any
@@ -1451,7 +1452,7 @@ def create_duty(request, org_id: int, payload: DutyIn):
         total_amount=total,
         status=payload.status
     )
-    sms_alpha.schedule_duty_sms(d.pk)   # one test SMS per new duty, after commit; edits never reach this line
+    sms_alpha.schedule_duty_created(d.pk)   # client SMS (+ driver SMS when a driver is already assigned), after commit; edits never reach this line
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 def _duty_conflicts(org, payload, vehicle, driver, exclude_pk=None):
@@ -1484,6 +1485,7 @@ def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
         client = Party.objects.filter(pk=int(payload.client_id), organization=org).first() if payload.client_id and payload.client_id.isdigit() else d.client
         vehicle = Vehicle.objects.filter(pk=int(payload.vehicle_id), organization=org).first() if payload.vehicle_id and payload.vehicle_id.isdigit() else d.vehicle
         driver = Party.objects.filter(pk=int(payload.driver_id), organization=org).first() if payload.driver_id and payload.driver_id.isdigit() else d.driver
+        previous_driver_id = d.driver_id
         _duty_conflicts(org, payload, vehicle, driver, exclude_pk=d.pk)
         d.date, d.client, d.client_name = payload.date, client, payload.client_name.strip()
         d.vehicle, d.vehicle_reg, d.driver, d.driver_name = vehicle, payload.vehicle_reg.strip(), driver, payload.driver_name.strip()
@@ -1494,6 +1496,8 @@ def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
         d.driver_allowance, d.additional_charge, d.discount = payload.driver_allowance, payload.additional_charge, payload.discount
         d.total_amount = d.agreed_rent + d.fuel_cost + d.overtime_charge + d.driver_allowance + d.additional_charge - d.discount
         d.save()
+        if d.driver_id and d.driver_id != previous_driver_id:
+            sms_alpha.schedule_driver_assigned(d.pk, d.driver_id)   # only a newly set/replaced driver is told; any other edit sends nothing
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 
@@ -2128,16 +2132,38 @@ def update_company_settings(request, org_id: int, payload: CompanyProfileIn):
     profile.save()
     return {'success': True, 'companyName': profile.company_name}
 
-# ─── SMS (Alpha SMS, test-only phase) ────────────────────────────────────────
+# ─── SMS (Alpha SMS: client booking + driver assignment notifications) ──────
 
 class SmsConfigIn(Schema):
     api_key: str = ''
-    test_recipient: str = ''
-    test_mode: bool = True
+    sender_id: Optional[str] = None
+    test_recipient: Optional[str] = None
+    enabled: Optional[bool] = None
+    mode: Optional[Literal['disabled', 'test', 'live']] = None
+    notify_client_booking: Optional[bool] = None
+    notify_driver_assignment: Optional[bool] = None
+    client_template: Optional[str] = None
+    driver_template: Optional[str] = None
+    confirm_live: str = ''
+
+
+class SmsPreviewIn(Schema):
+    kind: Literal['client', 'driver']
+    template: str = ''
 
 
 def _sms_blocked(b):
     raise HttpError(422, b.message)
+
+
+def _check_template(label, text):
+    text = (text or '').strip()
+    if len(text) > sms_alpha.MAX_CHARS:
+        raise HttpError(422, f'The {label} template is longer than {sms_alpha.MAX_CHARS} characters.')
+    bad = sms_alpha.unknown_placeholders(text)
+    if bad:
+        raise HttpError(422, f'The {label} template uses unsupported placeholders: ' + ', '.join('{' + n + '}' for n in bad))
+    return text
 
 
 @router.get('/orgs/{org_id}/tasin-settings/sms')
@@ -2149,18 +2175,51 @@ def get_sms_config(request, org_id: int):
 def save_sms_config(request, org_id: int, payload: SmsConfigIn):
     org = _get_org(request, org_id)
     cfg = sms_alpha.get_config(org)
-    number = ''
-    if payload.test_recipient.strip():
-        number = sms_alpha.normalize_number(payload.test_recipient)
-        if not number:
-            raise HttpError(422, 'Enter a valid Bangladesh mobile number, for example 01712345678.')
-    cfg.test_recipient = number
-    cfg.test_mode = payload.test_mode
+    if payload.test_recipient is not None:
+        number = ''
+        if payload.test_recipient.strip():
+            number = sms_alpha.normalize_number(payload.test_recipient)
+            if not number:
+                raise HttpError(422, 'Enter a valid Bangladesh mobile number, for example 01712345678.')
+        cfg.test_recipient = number
+    if payload.sender_id is not None:
+        sid = payload.sender_id.strip()
+        if sid and not re.fullmatch(r'[A-Za-z0-9._ -]{1,20}', sid):
+            raise HttpError(422, 'Sender ID may contain only letters, digits, space, dot, dash and underscore (max 20).')
+        cfg.sender_id = sid
+    if payload.enabled is not None:
+        cfg.enabled = payload.enabled
+    for f in ('notify_client_booking', 'notify_driver_assignment'):
+        if getattr(payload, f) is not None:
+            setattr(cfg, f, getattr(payload, f))
+    if payload.client_template is not None:
+        cfg.client_template = _check_template('Client Booking Confirmation', payload.client_template)
+    if payload.driver_template is not None:
+        cfg.driver_template = _check_template('Driver Duty Assignment', payload.driver_template)
+    if payload.mode is not None and payload.mode != cfg.mode:
+        if payload.mode == 'live':
+            # live sending to real clients/drivers: locked by the server unless SMS_LIVE_ALLOWED=1, and never without an explicit admin confirmation
+            if not sms_alpha.live_allowed():
+                raise HttpError(403, 'Live Recipient Mode is locked on this server (SMS_LIVE_ALLOWED is not set).')
+            if not is_super_admin(request.user, org):
+                raise HttpError(403, 'Only a Super Admin can activate Live Recipient Mode.')
+            if payload.confirm_live.strip() != sms_alpha.LIVE_PHRASE:
+                raise HttpError(422, f'Type "{sms_alpha.LIVE_PHRASE}" to confirm that real clients and drivers will receive SMS.')
+            cfg.live_confirmed_by, cfg.live_confirmed_at = request.user, timezone.now()
+        else:
+            cfg.live_confirmed_by, cfg.live_confirmed_at = None, None
+        cfg.mode = payload.mode
     if payload.api_key.strip():
         cfg.api_key_enc = sms_alpha.encrypt_key(payload.api_key.strip())   # stored encrypted; never returned
     cfg.updated_by = request.user
     cfg.save()
     return sms_alpha.view(cfg)
+
+
+@router.post('/orgs/{org_id}/tasin-settings/sms/preview')
+def preview_sms_template(request, org_id: int, payload: SmsPreviewIn):
+    _get_org(request, org_id)
+    return sms_alpha.preview(payload.template, payload.kind)
 
 
 @router.post('/orgs/{org_id}/tasin-settings/sms/check')
@@ -2178,12 +2237,14 @@ def send_test_sms(request, org_id: int):
         row = sms_alpha.send_test(org, request.user)
     except sms_alpha.SmsBlocked as b:
         _sms_blocked(b)
-    return {'config': sms_alpha.view(sms_alpha.get_config(org)), 'sms': next(h for h in sms_alpha.history(org, 5) if h['id'] == row.pk)}
+    return {'config': sms_alpha.view(sms_alpha.get_config(org)), 'sms': sms_alpha.row_dict(row)}
 
 
 @router.get('/orgs/{org_id}/tasin-settings/sms/history')
-def sms_history(request, org_id: int):
-    return sms_alpha.history(_get_org(request, org_id))
+def sms_history(request, org_id: int, recipient_type: str = '', event: str = '', status: str = '', booking: str = '',
+                date_from: date | None = None, date_to: date | None = None, q: str = ''):
+    return sms_alpha.history(_get_org(request, org_id), recipient_type=recipient_type, event=event, status=status, booking=booking,
+                             date_from=date_from, date_to=date_to, q=q)
 
 
 @router.post('/orgs/{org_id}/tasin-settings/sms/history/{log_id}/refresh')
@@ -2196,7 +2257,7 @@ def refresh_sms_status(request, org_id: int, log_id: int):
         sms_alpha.refresh_delivery(row)
     except sms_alpha.SmsBlocked as b:
         _sms_blocked(b)
-    return next(h for h in sms_alpha.history(org, 200) if h['id'] == row.pk)
+    return sms_alpha.row_dict(row)
 
 
 # ─── MODULE 15: RBAC & USER MANAGEMENT ────────────────────────────────────────

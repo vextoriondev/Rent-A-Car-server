@@ -78,6 +78,7 @@ RESEND_API_KEY = os.environ.get('RESEND_API_KEY','')
 EMAIL_FROM_ADDRESS = os.environ.get('EMAIL_FROM_ADDRESS','')   # a verified domain in Resend; for testing only, onboarding@resend.dev (delivers just to your own Resend account email)
 EMAIL_FROM_NAME = os.environ.get('EMAIL_FROM_NAME','RentFlow')
 EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT','10'))
+SMS_LIVE_ALLOWED = os.environ.get('SMS_LIVE_ALLOWED') == '1'   # server-side lock: live SMS to real clients/drivers cannot be switched on from the screen unless this is set
 ALPHA_SMS_API_KEY = os.environ.get('ALPHA_SMS_API_KEY','')   # Alpha SMS key; environment only, never committed. Without it the key can be saved (encrypted) from Settings
 
 # How queued SMS/email notices are sent (rentals/services/notify.py): thread (default, no broker needed) | celery | inline | off. Tests send inline.
