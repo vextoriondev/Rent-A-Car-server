@@ -247,14 +247,19 @@ class OwnerEventTests(Base):
         ev = self.last()
         self.assertEqual((ev.direction, ev.kind), ('noncash', 'owner_charge'))
         self.assertEqual((self.p.sms, self.p.mail), ([], []))
-        PartyDetail.objects.update_or_create(party=self.owner, defaults={})
         from ..models import VehicleDetail
         VehicleDetail.objects.update_or_create(vehicle=self.vehicle, defaults={'monthly_rent': D('40000')})
-        before = Ev.objects.count()
+        self.reset()
         self.post('/rent-accruals', {'period': '2026-11'})
-        if Ev.objects.count() > before:
-            self.assertEqual(self.last().direction, 'noncash')
-            self.assertEqual(self.p.sms, [])
+        ev = self.last()
+        self.assertEqual((ev.kind, ev.direction, ev.amount, ev.period), ('rent_accrual', 'noncash', D('40000'), 'Nov 2026'))
+        self.assertEqual({n.status for n in ev.notifications.all()}, {'skipped'})
+        self.assertEqual((self.p.sms, self.p.mail), ([], []))
+        accrual = ev.event_key.split(':')[1]
+        self.categories(noncash=True)
+        self.post(f'/rent-accruals/{accrual}/reverse', {'reason': 'wrong'})
+        self.assertEqual(self.last().original_reference, ev.reference)
+        self.assertIn('has been reversed', self.party_sms().message)
         self.categories(noncash=True); self.charge(1200)
         self.assertIn('No money was transferred', self.party_sms().message)
 
@@ -364,6 +369,19 @@ class OtherEventTests(Base):
         for path in ('/tasin-duties', f'/drivers/{self.driver.pk}/finance', '/daily-report?date_val=2026-11-20', '/tasin-transactions'):
             self.api('get', path, status=None)
         self.assertEqual((Ev.objects.count(), N.objects.count(), SmsLog.objects.count(), self.p.sms, self.p.mail), (0, 0, 0, [], []))
+
+
+class GarageBillChangeTests(Base):
+    def test_bill_adjustment_and_cancellation_are_noncash(self):
+        self.categories(noncash=True)
+        m = self.maintenance(1000)
+        self.assertIn('Garage bill recorded: Tk 1,000. No money was transferred. Remaining payable Tk 1,000.', self.party_sms().message)
+        self.api('put', f"/tasin-maintenance/{m['id']}", {'vehicle_reg': self.vehicle.registration, 'garage_name': self.garage.name, 'date': DAY,
+                 'problem_description': 'Oil', 'service_type': 'Oil Change', 'labour_cost': 1500})
+        self.assertEqual((self.last().kind, self.last().amount), ('garage_adjustment', D('500')))
+        self.api('delete', f"/tasin-maintenance/{m['id']}")
+        self.assertEqual((self.last().kind, self.last().direction), ('garage_cancel', 'noncash'))
+        self.assertNotIn(' paid to you', self.party_sms().message)
 
 
 # ── combined payment ─────────────────────────────────────────────────────────
@@ -812,3 +830,41 @@ class SettingsAndSecurityTests(Base):
             cfg = SmsConfig.objects.get(organization=self.org)
             self.assertNotIn('SECRET-DB-KEY-999', cfg.api_key_enc + r.content.decode())
             self.assertEqual(sms_alpha.get_api_key(cfg), ('SECRET-DB-KEY-999', 'database'))
+
+
+@override_settings(ALPHA_SMS_API_KEY=KEY, SMS_LIVE_ALLOWED=True)
+class AgreementEngineHookTests(TestCase):
+    """The older agreements engine (Billing / Settlements pages) posts through the same notification engine."""
+    def setUp(self):
+        from .base import build_worked_fixture
+        self.f = build_worked_fixture()
+        self.org = self.f['org']
+        Party.objects.filter(pk=self.f['customer'].pk).update(phone='01711000003')
+        cfg = sms_alpha.get_config(self.org)
+        cfg.enabled, cfg.mode, cfg.live_confirmed_at = True, 'live', timezone.now()
+        cfg.save()
+
+    def test_agreement_payment_creates_one_event_and_no_duplicate_legacy_notice(self):
+        from datetime import date
+        from .. import services
+        from ..models import NotificationOutbox
+        before = NotificationOutbox.objects.count()
+        with override_settings(NOTICE_DELIVERY='off'), self.captureOnCommitCallbacks(execute=True):
+            services.record_payment(self.org, self.f['user'], {'kind': 'customer_payment', 'amount': D('70000'), 'reference': 'AGR-1', 'method': 'bank',
+                                    'event_date': date(2026, 9, 20), 'allocations': [{'obligation_id': self.f['ob']['customer_rent'].pk, 'amount': D('70000')}]}, 'agr-key-1')
+        ev = Ev.objects.get(organization=self.org, kind='agreement_payment')
+        self.assertEqual((ev.direction, ev.amount, ev.role), ('received', D('70000'), 'client'))
+        self.assertEqual(N.objects.filter(event=ev, audience='party', channel='sms').get().status, 'pending')
+        self.assertEqual(NotificationOutbox.objects.count(), before)     # one message path only while the engine is on
+
+    def test_agreement_expense_and_its_reversal(self):
+        from datetime import date
+        from .. import services
+        exp = services.record_expense(self.org, self.f['user'], {'period_id': self.f['period'].pk, 'category': 'fuel', 'amount': D('500'), 'event_date': date(2026, 9, 10),
+                                      'description': 'x', 'receipt_reference': 'R-1', 'paid_by': 'operator', 'responsible': 'owner', 'reference': 'R-1', 'offset_owner': False, 'override_reason': ''}, 'exp-key-1')
+        if exp.state == 'posted':
+            self.assertEqual(Ev.objects.filter(kind='agreement_expense').count(), 1)
+            services.reverse_expense(self.org, self.f['user'], exp.pk, 'wrong')
+            self.assertTrue(Ev.objects.filter(event_key=f'agrexp-rev:{exp.pk}').exists())
+        else:
+            self.fail(f'expense did not post: {exp.state}')
