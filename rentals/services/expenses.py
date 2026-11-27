@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 from datetime import date, timedelta
+from . import fin_events
 from ..models import Document, MaintenanceCase, Period, AgreementVersion, Approval, Expense, ExpenseCategory, ExpenseRule, JournalEntry, Obligation, OwnerOffset
 from .audit import audit, snap
 from .charges import _post as post_charge_line
@@ -122,6 +123,7 @@ def post_expense_locked(expense,approver=None):
     expense.approved_by=approver
     expense.save(update_fields=['state','approved_by'])
     _book(expense,approver)
+    fin_events.agreement_expense(p.organization,expense,approver or expense.recorded_by)
     notice(p.organization,f'expense:{expense.pk}:owner',p.obligations.get(kind=Obligation.Kind.OWNER).party,'expense_posted',{'expense_id':expense.public_id}) if expense.responsible=='owner' else None
     return expense
 
@@ -254,4 +256,5 @@ def reverse_expense(org,user,expense_id,reason):
     expense.reversal_reason=reason.strip()
     expense.save(update_fields=['state','reversed_by','reversed_at','reversal_reason'])
     audit(org,user,'expense.reverse','expense',expense.pk,before=before,after=snap(expense,EXP_FIELDS),reason=reason)
+    fin_events.agreement_expense_reversed(org,expense,user)
     return expense

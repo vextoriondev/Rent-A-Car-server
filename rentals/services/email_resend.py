@@ -5,6 +5,7 @@ reports `sent=False`: it never claims a delivery that did not happen (M7 contrac
 """
 import json
 import logging
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -23,14 +24,15 @@ class EmailResult:
 def resend_configured() -> bool:
     return bool(settings.RESEND_API_KEY and settings.EMAIL_FROM_ADDRESS)
 
-def send_email(to: str, subject: str, text: str, html: str = '', reply_to: str = '') -> EmailResult:
+def send_email(to: str, subject: str, text: str, html: str = '', reply_to: str = '', from_name: str = '') -> EmailResult:
     """Send one email. Never raises on a provider failure: the caller records `error` and keeps the notice retryable."""
     if not to:
         return EmailResult(False, 'none', error='No recipient address.')
     if not resend_configured():
         log.info('Email not sent (Resend not configured): to=%s subject=%s', to, subject)
         return EmailResult(False, 'console', error='Resend is not configured. No email was sent.')
-    body = {'from': f'{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM_ADDRESS}>', 'to': [to], 'subject': subject, 'text': text}
+    sender = re.sub(r'[<>\r\n"]', '', from_name or settings.EMAIL_FROM_NAME)   # no header injection through the display name
+    body = {'from': f'{sender} <{settings.EMAIL_FROM_ADDRESS}>', 'to': [to], 'subject': subject, 'text': text}
     if html: body['html'] = html
     if reply_to: body['reply_to'] = reply_to
     req = urllib.request.Request(RESEND_URL, data=json.dumps(body).encode(), method='POST',

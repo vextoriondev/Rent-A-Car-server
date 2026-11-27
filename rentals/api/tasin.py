@@ -30,7 +30,8 @@ from ..services.tasin import (
     generate_organization_backup
 )
 from ..services import finance as fin
-from ..services import sms_alpha
+from ..services import sms_alpha, finnotify, fin_events
+from ..services.audit import audit
 from ..models import SmsLog
 from ..services.files.attachments import profile_map, NO_PHOTO
 from .tasin_auth import tasin_auth
@@ -194,6 +195,7 @@ class GarageIn(Schema):
     name: str
     contact_person: str = ''
     mobile: str
+    email: str = ''
     address: str = ''
     garage_type: Literal['General', 'AC Specialist', 'Body Works', 'Engine', 'Electrical'] = 'General'
     status: str = 'Active'
@@ -919,17 +921,7 @@ def pay_driver(request, org_id: int, driver_id: int, payload: PaymentActionIn):
     actor = _resolve_actor(request, org)
     amount = fin.money(payload.amount)
     on_date = payload.date or date.today()
-    with transaction.atomic():
-        d = fin.lock_party(org, driver_id, 'driver')
-        fin.ensure_salary_accrual(org, d, on_date, actor)
-        bal = fin.balance(d, fin.A.DRIVER_SALARY)
-        if amount > bal:
-            raise fin.FinanceError('exceeds_balance', f'Payment (৳{amount}) exceeds the salary due (৳{bal})')
-        fin.post_entry(org, d, fin.A.DRIVER_SALARY, fin.T.PAYMENT, -amount, on_date, actor, payment_method=payload.payment_method,
-                       reference=payload.reference, description=payload.note or 'Salary payout', source_type='salary_payout')
-        fin._post_account_txn(org, actor, on_date, 'Expense', 'Driver Salary', d.name, amount, payload.payment_method, payload.reference,
-                              f'Salary / Payout to driver {d.name}: {payload.note}', source='salary_payout')
-        remaining = fin.balance(d, fin.A.DRIVER_SALARY)
+    d, remaining = fin.salary_payout(org, driver_id, actor, amount, on_date, payload.payment_method, payload.reference, payload.note)
     return {'success': True, 'driver': d.name, 'amountPaid': float(amount), 'remainingDue': float(remaining)}
 
 @router.delete('/orgs/{org_id}/tasin-drivers/{driver_id}')
@@ -1226,6 +1218,7 @@ def create_invoice(request, org_id: int, payload: InvoiceCreateIn):
             fin.post_entry(org, client, fin.A.CLIENT_RECEIVABLE, fin.T.INVOICE, inv.total_amount, inv.issue_date, None,
                            unique_key=f'invoice:{inv.pk}', reference=inv.invoice_number, description=f'Invoice {inv.invoice_number}',
                            source_type='invoice', source_id=str(inv.pk))
+            fin_events.invoice_raised(org, inv, _resolve_actor(request, org))
 
     return {
         'id': str(inv.pk),
@@ -1329,7 +1322,7 @@ def record_invoice_payment(request, org_id: int, invoice_id: int, payload: Invoi
                        description=f'Payment for {inv.invoice_number}', source_type='invoice_payment', source_id=str(inv.pk))
 
         # Record transaction in accounts ledger
-        AccountTransaction.objects.create(
+        receipt = AccountTransaction.objects.create(
             organization=org,
             transaction_id=fin.new_txn_id('TXN'),     # unique: a per-second timestamp collided when several receipts were posted in the same second
             date=payload.date,
@@ -1342,6 +1335,7 @@ def record_invoice_payment(request, org_id: int, invoice_id: int, payload: Invoi
             description=f"Invoice Payment for {inv.invoice_number}: {payload.notes or 'Settlement'}",
             to_account=account
         )
+        fin_events.invoice_payment(org, inv, p, receipt.transaction_id, _resolve_actor(request, org))
 
     return {
         'success': True,
@@ -1452,7 +1446,6 @@ def create_duty(request, org_id: int, payload: DutyIn):
         total_amount=total,
         status=payload.status
     )
-    sms_alpha.schedule_duty_created(d.pk)   # client SMS (+ driver SMS when a driver is already assigned), after commit; edits never reach this line
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 def _duty_conflicts(org, payload, vehicle, driver, exclude_pk=None):
@@ -1485,7 +1478,6 @@ def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
         client = Party.objects.filter(pk=int(payload.client_id), organization=org).first() if payload.client_id and payload.client_id.isdigit() else d.client
         vehicle = Vehicle.objects.filter(pk=int(payload.vehicle_id), organization=org).first() if payload.vehicle_id and payload.vehicle_id.isdigit() else d.vehicle
         driver = Party.objects.filter(pk=int(payload.driver_id), organization=org).first() if payload.driver_id and payload.driver_id.isdigit() else d.driver
-        previous_driver_id = d.driver_id
         _duty_conflicts(org, payload, vehicle, driver, exclude_pk=d.pk)
         d.date, d.client, d.client_name = payload.date, client, payload.client_name.strip()
         d.vehicle, d.vehicle_reg, d.driver, d.driver_name = vehicle, payload.vehicle_reg.strip(), driver, payload.driver_name.strip()
@@ -1496,8 +1488,6 @@ def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
         d.driver_allowance, d.additional_charge, d.discount = payload.driver_allowance, payload.additional_charge, payload.discount
         d.total_amount = d.agreed_rent + d.fuel_cost + d.overtime_charge + d.driver_allowance + d.additional_charge - d.discount
         d.save()
-        if d.driver_id and d.driver_id != previous_driver_id:
-            sms_alpha.schedule_driver_assigned(d.pk, d.driver_id)   # only a newly set/replaced driver is told; any other edit sends nothing
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 
@@ -1554,7 +1544,8 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
         if dup:
             raise ApiError(409, f"Transaction with reference '{payload.reference}' already exists ({dup.transaction_id})")
     count = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').count() + 1
-    t = AccountTransaction.objects.create(
+    with transaction.atomic():
+      t = AccountTransaction.objects.create(
         organization=org,
         transaction_id=f'EXP-{count:03d}',
         date=payload.date,
@@ -1567,6 +1558,7 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
         reference=payload.reference,
         description=f'{payload.title}: {payload.note}'
     )
+      fin_events.daily_expense(org, t, payload.title, _resolve_actor(request, org))
     return {'id': str(t.pk), 'expenseId': t.transaction_id, 'amount': float(t.amount), 'success': True}
 
 # ─── MODULE 08: MAINTENANCE & GARAGE MANAGEMENT ───────────────────────────────
@@ -1581,6 +1573,7 @@ def list_garages(request, org_id: int):
         'name': g.name,
         'contactPerson': g.contact_person,
         'mobile': g.mobile,
+        'email': g.email,
         'address': g.address,
         'garageType': g.garage_type,
         'status': g.status,
@@ -1592,6 +1585,7 @@ def list_garages(request, org_id: int):
 @router.post('/orgs/{org_id}/tasin-garages')
 def create_garage(request, org_id: int, payload: GarageIn):
     org = _get_org(request, org_id)
+    _check_email(payload.email)
     count = Garage.objects.filter(organization=org).count() + 1
     g = Garage.objects.create(
         organization=org,
@@ -1599,6 +1593,7 @@ def create_garage(request, org_id: int, payload: GarageIn):
         name=payload.name.strip(),
         contact_person=payload.contact_person.strip(),
         mobile=payload.mobile.strip(),
+        email=payload.email.strip(),
         address=payload.address.strip(),
         garage_type=payload.garage_type,
         status=payload.status
@@ -1612,6 +1607,27 @@ def record_garage_payment(request, org_id: int, garage_id: int, payload: Payment
                                                    payload.payment_method, payload.reference, payload.note)
     g = Garage.objects.get(pk=garage_id)
     return {'success': True, 'garage': g.name, 'amountPaid': float(payload.amount), 'remainingDue': float(outstanding)}
+
+class GarageContactIn(Schema):
+    mobile: str
+    email: str = ''
+
+
+def _check_email(value):
+    if value.strip() and not finnotify.valid_email(value.strip()):
+        raise HttpError(422, 'Enter a valid email address or leave it empty.')
+
+
+@router.put('/orgs/{org_id}/tasin-garages/{garage_id}/contact')
+def update_garage_contact(request, org_id: int, garage_id: int, payload: GarageContactIn):
+    org = _get_org(request, org_id)
+    g = Garage.objects.filter(pk=garage_id, organization=org).first()
+    if not g: raise ApiError(404, 'Garage not found')
+    _check_email(payload.email)
+    g.mobile, g.email = payload.mobile.strip(), payload.email.strip()
+    g.save(update_fields=['mobile', 'email'])
+    return {'id': str(g.pk), 'mobile': g.mobile, 'email': g.email, 'success': True}
+
 
 @router.delete('/orgs/{org_id}/tasin-garages/{garage_id}')
 def delete_garage(request, org_id: int, garage_id: int):
@@ -1849,7 +1865,7 @@ def transfer_money(request, org_id: int, payload: TransferIn):
         to_acc.save()
 
         count = AccountTransaction.objects.filter(organization=org).count() + 1
-        AccountTransaction.objects.create(
+        moved = AccountTransaction.objects.create(
             organization=org,
             transaction_id=f'TXN-{count:03d}',
             date=payload.date or date.today(),
@@ -1862,6 +1878,7 @@ def transfer_money(request, org_id: int, payload: TransferIn):
             from_account=from_acc,
             to_account=to_acc
         )
+        fin_events.account_transfer(org, moved, from_acc.name, to_acc.name, _resolve_actor(request, org))
     return {'success': True, 'from': from_acc.name, 'to': to_acc.name, 'amount': float(payload.amount)}
 
 # ─── MODULE 11: DUE & COLLECTION MANAGEMENT ──────────────────────────────────
@@ -2132,7 +2149,7 @@ def update_company_settings(request, org_id: int, payload: CompanyProfileIn):
     profile.save()
     return {'success': True, 'companyName': profile.company_name}
 
-# ─── SMS (Alpha SMS: client booking + driver assignment notifications) ──────
+# ─── SMS provider settings (Alpha SMS) ──────────────────────────────────────
 
 class SmsConfigIn(Schema):
     api_key: str = ''
@@ -2140,30 +2157,7 @@ class SmsConfigIn(Schema):
     test_recipient: Optional[str] = None
     enabled: Optional[bool] = None
     mode: Optional[Literal['disabled', 'test', 'live']] = None
-    notify_client_booking: Optional[bool] = None
-    notify_driver_assignment: Optional[bool] = None
-    client_template: Optional[str] = None
-    driver_template: Optional[str] = None
     confirm_live: str = ''
-
-
-class SmsPreviewIn(Schema):
-    kind: Literal['client', 'driver']
-    template: str = ''
-
-
-def _sms_blocked(b):
-    raise HttpError(422, b.message)
-
-
-def _check_template(label, text):
-    text = (text or '').strip()
-    if len(text) > sms_alpha.MAX_CHARS:
-        raise HttpError(422, f'The {label} template is longer than {sms_alpha.MAX_CHARS} characters.')
-    bad = sms_alpha.unknown_placeholders(text)
-    if bad:
-        raise HttpError(422, f'The {label} template uses unsupported placeholders: ' + ', '.join('{' + n + '}' for n in bad))
-    return text
 
 
 @router.get('/orgs/{org_id}/tasin-settings/sms')
@@ -2175,6 +2169,7 @@ def get_sms_config(request, org_id: int):
 def save_sms_config(request, org_id: int, payload: SmsConfigIn):
     org = _get_org(request, org_id)
     cfg = sms_alpha.get_config(org)
+    before = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient)}
     if payload.test_recipient is not None:
         number = ''
         if payload.test_recipient.strip():
@@ -2186,26 +2181,27 @@ def save_sms_config(request, org_id: int, payload: SmsConfigIn):
         sid = payload.sender_id.strip()
         if sid and not re.fullmatch(r'[A-Za-z0-9._ -]{1,20}', sid):
             raise HttpError(422, 'Sender ID may contain only letters, digits, space, dot, dash and underscore (max 20).')
+        if sid != cfg.sender_id:   # a changed Sender ID needs its approval to be confirmed again
+            ns = finnotify.get_settings(org)
+            ns.sender_id_approved = False
+            ns.save(update_fields=['sender_id_approved'])
         cfg.sender_id = sid
     if payload.enabled is not None:
         cfg.enabled = payload.enabled
-    for f in ('notify_client_booking', 'notify_driver_assignment'):
-        if getattr(payload, f) is not None:
-            setattr(cfg, f, getattr(payload, f))
-    if payload.client_template is not None:
-        cfg.client_template = _check_template('Client Booking Confirmation', payload.client_template)
-    if payload.driver_template is not None:
-        cfg.driver_template = _check_template('Driver Duty Assignment', payload.driver_template)
+    went_live = False
     if payload.mode is not None and payload.mode != cfg.mode:
         if payload.mode == 'live':
-            # live sending to real clients/drivers: locked by the server unless SMS_LIVE_ALLOWED=1, and never without an explicit admin confirmation
+            # live sending to real parties: locked by the server unless SMS_LIVE_ALLOWED=1, and never without an explicit admin confirmation
             if not sms_alpha.live_allowed():
                 raise HttpError(403, 'Live Recipient Mode is locked on this server (SMS_LIVE_ALLOWED is not set).')
             if not is_super_admin(request.user, org):
                 raise HttpError(403, 'Only a Super Admin can activate Live Recipient Mode.')
             if payload.confirm_live.strip() != sms_alpha.LIVE_PHRASE:
-                raise HttpError(422, f'Type "{sms_alpha.LIVE_PHRASE}" to confirm that real clients and drivers will receive SMS.')
+                raise HttpError(422, f'Type "{sms_alpha.LIVE_PHRASE}" to confirm that real parties will receive messages.')
+            if not sms_alpha.get_api_key(cfg)[0]:
+                raise HttpError(422, 'Configure the Alpha SMS API key before activating Live mode.')
             cfg.live_confirmed_by, cfg.live_confirmed_at = request.user, timezone.now()
+            went_live = True
         else:
             cfg.live_confirmed_by, cfg.live_confirmed_at = None, None
         cfg.mode = payload.mode
@@ -2213,13 +2209,9 @@ def save_sms_config(request, org_id: int, payload: SmsConfigIn):
         cfg.api_key_enc = sms_alpha.encrypt_key(payload.api_key.strip())   # stored encrypted; never returned
     cfg.updated_by = request.user
     cfg.save()
+    after = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient), 'api_key_changed': bool(payload.api_key.strip())}
+    audit(org, request.user, 'notify.live.activate' if went_live else 'notify.sms.settings', 'sms_config', cfg.pk, before=before, after=after)
     return sms_alpha.view(cfg)
-
-
-@router.post('/orgs/{org_id}/tasin-settings/sms/preview')
-def preview_sms_template(request, org_id: int, payload: SmsPreviewIn):
-    _get_org(request, org_id)
-    return sms_alpha.preview(payload.template, payload.kind)
 
 
 @router.post('/orgs/{org_id}/tasin-settings/sms/check')
@@ -2227,7 +2219,7 @@ def check_sms_connection(request, org_id: int):
     try:
         return sms_alpha.check_connection(_get_org(request, org_id), request.user)
     except sms_alpha.SmsBlocked as b:
-        _sms_blocked(b)
+        raise HttpError(422, b.message)
 
 
 @router.post('/orgs/{org_id}/tasin-settings/sms/test')
@@ -2236,15 +2228,14 @@ def send_test_sms(request, org_id: int):
     try:
         row = sms_alpha.send_test(org, request.user)
     except sms_alpha.SmsBlocked as b:
-        _sms_blocked(b)
+        raise HttpError(422, b.message)
     return {'config': sms_alpha.view(sms_alpha.get_config(org)), 'sms': sms_alpha.row_dict(row)}
 
 
 @router.get('/orgs/{org_id}/tasin-settings/sms/history')
-def sms_history(request, org_id: int, recipient_type: str = '', event: str = '', status: str = '', booking: str = '',
-                date_from: date | None = None, date_to: date | None = None, q: str = ''):
-    return sms_alpha.history(_get_org(request, org_id), recipient_type=recipient_type, event=event, status=status, booking=booking,
-                             date_from=date_from, date_to=date_to, q=q)
+def sms_history(request, org_id: int, booking: str = '', q: str = ''):
+    """Read-only log of the earlier test-phase SMS (test messages and the removed booking notifications)."""
+    return sms_alpha.history(_get_org(request, org_id), booking=booking, q=q)
 
 
 @router.post('/orgs/{org_id}/tasin-settings/sms/history/{log_id}/refresh')
@@ -2256,7 +2247,7 @@ def refresh_sms_status(request, org_id: int, log_id: int):
     try:
         sms_alpha.refresh_delivery(row)
     except sms_alpha.SmsBlocked as b:
-        _sms_blocked(b)
+        raise HttpError(422, b.message)
     return sms_alpha.row_dict(row)
 
 

@@ -22,10 +22,6 @@ class SmsConfig(models.Model):
     enabled = models.BooleanField(default=False)                      # master switch
     mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.DISABLED)
     sender_id = models.CharField(max_length=20, blank=True, default='')   # only an approved Sender ID; blank means none is sent
-    notify_client_booking = models.BooleanField(default=True)
-    notify_driver_assignment = models.BooleanField(default=True)
-    client_template = models.TextField(blank=True, default='')        # blank = built-in default
-    driver_template = models.TextField(blank=True, default='')
     live_confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     live_confirmed_at = models.DateTimeField(null=True, blank=True)
     last_balance = models.CharField(max_length=30, blank=True, default='')

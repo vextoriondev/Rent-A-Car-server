@@ -23,6 +23,7 @@ CENT = Decimal('0.01')
 A = E.Account
 T = E.EntryType
 
+from . import fin_events
 
 class FinanceError(DomainError):
     """Business-rule violation with a plain-English message (HTTP 422, or the status the API maps from `status`)."""
@@ -214,8 +215,9 @@ def issue_advance(org, driver, user, amount, on_date, method='Cash', reference='
         entry, created = post_entry(org, driver, A.DRIVER_ADVANCE, T.ISSUE, amount, on_date, user, unique_key=key and f'advance:{key}',
                                     payment_method=method, reference=reference, description=description or 'Advance issued', source_type='advance')
         if created:
-            _post_account_txn(org, user, on_date, 'Expense', 'Driver Advance', driver.name, amount, method, reference,
-                              f'Advance to {driver.name}: {description}', source='driver_advance', key=key and f'advance-txn:{key}')
+            txn = _post_account_txn(org, user, on_date, 'Expense', 'Driver Advance', driver.name, amount, method, reference,
+                                    f'Advance to {driver.name}: {description}', source='driver_advance', key=key and f'advance-txn:{key}')
+            fin_events.driver_issue(org, entry, user, 'advance', txn)
             audit(org, user, 'driver.advance.issue', 'party', driver.pk, after={'amount': amount, 'date': on_date})
     return entry
 
@@ -232,9 +234,12 @@ def issue_fuel_gas(org, driver, user, amount, on_date, vehicle=None, reference='
         lock_party(org, driver.pk, 'driver')
         entry, created = post_entry(org, driver, account, T.ISSUE, amount, on_date, user, unique_key=key and f'fuel:{key}', vehicle=vehicle,
                                     payment_method=method, reference=reference, description=description or 'Fuel/Gas money', source_type='fuel_gas')
+        txn = None
         if created and direction == 'driver_owes':
-            _post_account_txn(org, user, on_date, 'Expense', 'Fuel/Gas Advance', driver.name, amount, method, reference,
-                              f'Fuel/Gas money to {driver.name}: {description}', vehicle.registration if vehicle else '', 'fuel_gas', key and f'fuel-txn:{key}')
+            txn = _post_account_txn(org, user, on_date, 'Expense', 'Fuel/Gas Advance', driver.name, amount, method, reference,
+                                    f'Fuel/Gas money to {driver.name}: {description}', vehicle.registration if vehicle else '', 'fuel_gas', key and f'fuel-txn:{key}')
+        if created:
+            fin_events.driver_issue(org, entry, user, 'fuel', txn, vehicle)
         audit(org, user, 'driver.fuel_gas.issue', 'party', driver.pk, after={'amount': amount, 'direction': direction})
     return entry
 
@@ -323,6 +328,7 @@ def pay_salary(org, driver_id, user, month, on_date, method='Cash', reference=''
                                   f'Fuel/Gas reimbursed to {driver.name}', source='salary_payment', key=f'salpay-txn:{sid}:fuelcash')
         audit(org, user, 'driver.salary.pay', 'salary_payment', sp.pk, after={'month': month, 'net': net, 'paid': paid, 'advance': adv, 'fuel': fuel})
         _sync_counters(driver)
+        fin_events.salary_settled(org, sp, user)
     return sp, False
 
 
@@ -342,7 +348,25 @@ def reverse_salary_payment(org, payment_id, user, reason=''):
         sp.status = 'reversed'
         sp.save(update_fields=['status'])
         audit(org, user, 'driver.salary.reverse', 'salary_payment', sp.pk, reason=reason)
+        fin_events.salary_reversed(org, sp, user)
     return sp
+
+
+def salary_payout(org, driver_id, user, amount, on_date, method='Cash', reference='', note='', unique_key=None):
+    """Ad-hoc salary payout through the party ledger, capped at the salary due. -> (driver, remaining_due)."""
+    with transaction.atomic():
+        d = lock_party(org, driver_id, 'driver')
+        ensure_salary_accrual(org, d, on_date, user)
+        bal = balance(d, A.DRIVER_SALARY)
+        if amount > bal:
+            raise FinanceError('exceeds_balance', f'Payment (৳{amount}) exceeds the salary due (৳{bal})')
+        entry, created = post_entry(org, d, A.DRIVER_SALARY, T.PAYMENT, -amount, on_date, user, unique_key=unique_key, payment_method=method,
+                                    reference=reference, description=note or 'Salary payout', source_type='salary_payout')
+        if created:
+            txn = _post_account_txn(org, user, on_date, 'Expense', 'Driver Salary', d.name, amount, method, reference,
+                                    f'Salary / Payout to driver {d.name}: {note}', source='salary_payout')
+            fin_events.driver_payout(org, entry, txn, user)
+        return d, balance(d, A.DRIVER_SALARY)
 
 
 def driver_summary(org, driver, date_from=None, date_to=None):
@@ -520,6 +544,7 @@ def accrue_rent(org, user, period, owner_id=None, vehicle_ids=None):
             post_entry(org, owner, A.OWNER_PAYABLE, T.ACCRUAL, acc.amount, first, user, unique_key=f'rent:{acc.pk}', period=period, vehicle=vehicle,
                        description=f'Monthly rent {period} – {vehicle.registration} ({line["calculation"]})', source_type='rent_accrual', source_id=str(acc.pk))
             audit(org, user, 'owner.rent.accrue', 'rent_accrual', acc.pk, after={'period': period, 'amount': acc.amount, 'vehicle': vehicle.registration})
+            fin_events.rent_accrued(org, acc, user)
             created.append({**line, 'accrualId': acc.pk, 'alreadyPosted': True})
     return {'period': period, 'created': created, 'skipped': skipped}
 
@@ -541,6 +566,7 @@ def reverse_rent_accrual(org, user, accrual_id, reason):
         acc.reversal_reason = reason[:240]
         acc.save(update_fields=['status', 'reversal_reason'])
         audit(org, user, 'owner.rent.reverse', 'rent_accrual', acc.pk, reason=reason)
+        fin_events.rent_reversed(org, acc, user)
     return acc
 
 
@@ -561,10 +587,12 @@ def party_payment(org, party_id, kind, user, amount, on_date, method='Cash', ref
         entry, created = post_entry(org, party, account, T.PAYMENT, -amount, on_date, user, unique_key=key and f'{kind}pay:{key}',
                                     payment_method=method, reference=reference, description=note or ('Payment to owner' if kind == 'owner' else 'Payment received'),
                                     source_type=f'{kind}_payment', vehicle=vehicle)
-        _post_account_txn(org, user, on_date, 'Expense' if kind == 'owner' else 'Income', 'Owner Payment' if kind == 'owner' else 'Customer Collection',
+        txn = _post_account_txn(org, user, on_date, 'Expense' if kind == 'owner' else 'Income', 'Owner Payment' if kind == 'owner' else 'Customer Collection',
                           party.name, amount, method, reference, f'{"Payment to owner" if kind == "owner" else "Payment received from client"} {party.name}: {note}',
                           vehicle.registration if vehicle else '', f'{kind}_payment', key and f'{kind}pay-txn:{key}')
         audit(org, user, f'{kind}.payment', 'party', party.pk, after={'amount': amount, 'date': on_date})
+        if created:
+            fin_events.ledger_payment(org, entry, party, kind, balance(party, account), txn, user, vehicle)
         return entry, balance(party, account), False
 
 
@@ -643,6 +671,7 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
         if ref and AccountTransaction.objects.filter(organization=org, reference=ref, source='vehicle_payment').exists():
             raise FinanceError('duplicate_reference', f'Payment reference "{ref}" has already been used', status=409)
         party = lock_party(org, party_id) if party_id else None
+        inv = None
         if invoice_id:
             if direction != 'receive':
                 raise FinanceError('invoice_direction', 'Only received payments can be applied to an invoice')
@@ -666,6 +695,7 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
                                 'Vehicle Payment Received' if direction == 'receive' else 'Vehicle Payment Made', counterparty, amount, method, ref,
                                 description, vehicle.registration, 'vehicle_payment', f'vehpay:{key}' if key else None)
         audit(org, user, f'vehicle.payment.{direction}', 'vehicle', vehicle.pk, after={'amount': amount, 'reference': ref, 'invoice': invoice_id})
+        fin_events.vehicle_payment(org, txn, direction, vehicle, party, inv, user)
     return txn, False
 
 
@@ -715,6 +745,7 @@ def _custom_transaction(org, user, kind, title, amount, on_date, method='Cash', 
         txn = _post_account_txn(org, user, on_date, kind, 'Custom', party_name, amount, method, reference.strip(), description or title, vehicle_reg,
                                 'custom', f'custom:{key}' if key else None, custom_title=title)
         audit(org, user, 'transaction.custom', 'account_transaction', txn.pk, after={'title': title, 'amount': amount, 'type': kind})
+        fin_events.custom_transaction(org, txn, user)
     return txn, False
 
 
@@ -893,6 +924,7 @@ def owner_charge(org, owner_id, user, amount, on_date, description, vehicle=None
                                     period=month_key(on_date), vehicle=vehicle, reference=reference, description=description.strip(), source_type='owner_charge')
         if created:
             audit(org, user, 'owner.charge', 'party', owner.pk, after={'amount': amount, 'description': description})
+            fin_events.owner_charge(org, entry, user)
     return entry, not created
 
 
@@ -911,10 +943,12 @@ def reverse_issue_entry(org, entry_id, user, reason):
             raise FinanceError('already_settled', 'Part of this amount was already settled; reverse the settlement first', status=409)
         rev = reverse_entry(org, e, user, reason)
         txn = AccountTransaction.objects.filter(organization=org, idempotency_key__in=[f'advance-txn:{e.unique_key.split(":", 1)[1]}', f'fuel-txn:{e.unique_key.split(":", 1)[1]}']).first() if e.unique_key and ':' in e.unique_key else None
+        rev_txn = None
         if txn:
-            _post_account_txn(org, user, date.today(), 'Income', f'Reversal: {txn.category}', txn.related_person, txn.amount, txn.payment_method, txn.reference,
-                              f'Reversal of {txn.transaction_id}: {reason}', txn.vehicle_reg, 'issue_reversal')
+            rev_txn = _post_account_txn(org, user, date.today(), 'Income', f'Reversal: {txn.category}', txn.related_person, txn.amount, txn.payment_method, txn.reference,
+                                        f'Reversal of {txn.transaction_id}: {reason}', txn.vehicle_reg, 'issue_reversal')
         audit(org, user, 'driver.issue.reverse', 'party', e.party_id, reason=reason)
+        fin_events.issue_reversed(org, e, user, rev_txn)
         return rev
 
 

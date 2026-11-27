@@ -8,6 +8,8 @@ from .audit import audit
 from .finance import FinanceError, money, S, ZERO, _post_account_txn
 from ..models import Garage, GarageLedgerEntry as G, AccountTransaction, Vehicle, MaintenanceRecord
 
+from . import fin_events
+
 
 def lock_garage(org, garage_id):
     g = Garage.objects.select_for_update().filter(pk=garage_id, organization=org).first()
@@ -48,22 +50,29 @@ def post(org, garage, entry_type, delta, on_date, user=None, unique_key=None, **
     return e, True
 
 
+def _notify_bill(org, what, user, result):
+    entry, created = result
+    if created:
+        fin_events.garage_bill(org, entry, what, user)
+    return result
+
+
 # ── bills (called from the maintenance endpoints) ──────────────────────────
 
 def bill_for_maintenance(org, garage, maintenance, user=None):
     vehicle = maintenance.vehicle
     n = G.objects.filter(garage=garage, maintenance_id=maintenance.pk, entry_type=G.EntryType.BILL).count() + 1
-    return post(org, garage, G.EntryType.BILL, maintenance.total_cost, maintenance.date, user, unique_key=f'mnt:{maintenance.pk}:bill:g{garage.pk}:{n}',
+    return _notify_bill(org, 'bill', user, post(org, garage, G.EntryType.BILL, maintenance.total_cost, maintenance.date, user, unique_key=f'mnt:{maintenance.pk}:bill:g{garage.pk}:{n}',
                 vehicle=vehicle, maintenance_id=maintenance.pk, reference=maintenance.maintenance_id,
-                description=f'{maintenance.maintenance_id} – {maintenance.vehicle_reg}: {maintenance.service_type}')
+                description=f'{maintenance.maintenance_id} – {maintenance.vehicle_reg}: {maintenance.service_type}'))
 
 
 def adjust_for_maintenance(org, garage, maintenance, old_total, user=None):
     diff = maintenance.total_cost - old_total
     n = G.objects.filter(garage=garage, maintenance_id=maintenance.pk, entry_type=G.EntryType.ADJUSTMENT).count() + 1
-    return post(org, garage, G.EntryType.ADJUSTMENT, diff, date.today(), user, unique_key=f'mnt:{maintenance.pk}:adj:g{garage.pk}:{n}',
+    return _notify_bill(org, 'adjustment', user, post(org, garage, G.EntryType.ADJUSTMENT, diff, date.today(), user, unique_key=f'mnt:{maintenance.pk}:adj:g{garage.pk}:{n}',
                 vehicle=maintenance.vehicle, maintenance_id=maintenance.pk, reference=maintenance.maintenance_id,
-                description=f'Cost of {maintenance.maintenance_id} changed from {old_total} to {maintenance.total_cost}')
+                description=f'Cost of {maintenance.maintenance_id} changed from {old_total} to {maintenance.total_cost}'))
 
 
 def cancel_maintenance_bill(org, garage, maintenance, user=None):
@@ -72,8 +81,8 @@ def cancel_maintenance_bill(org, garage, maintenance, user=None):
     if net == 0:
         net = maintenance.total_cost   # job predates the ledger (covered by the legacy balance)
     n = G.objects.filter(garage=garage, maintenance_id=maintenance.pk, description__endswith='removed from this garage').count() + 1
-    return post(org, garage, G.EntryType.ADJUSTMENT, -net, date.today(), user, unique_key=f'mnt:{maintenance.pk}:cancel:g{garage.pk}:{n}',
-                vehicle=maintenance.vehicle, maintenance_id=maintenance.pk, reference=maintenance.maintenance_id, description=f'{maintenance.maintenance_id} removed from this garage')
+    return _notify_bill(org, 'cancel', user, post(org, garage, G.EntryType.ADJUSTMENT, -net, date.today(), user, unique_key=f'mnt:{maintenance.pk}:cancel:g{garage.pk}:{n}',
+                vehicle=maintenance.vehicle, maintenance_id=maintenance.pk, reference=maintenance.maintenance_id, description=f'{maintenance.maintenance_id} removed from this garage'))
 
 
 # ── payments ───────────────────────────────────────────────────────────────
@@ -95,9 +104,10 @@ def pay_garage(org, garage_id, user, amount, on_date, method='Cash', reference='
             raise FinanceError('exceeds_balance', f'Payment (৳{amount}) exceeds the outstanding payable (৳{outstanding})')
         entry, _ = post(org, garage, G.EntryType.PAYMENT, -amount, on_date, user, unique_key=f'gpay:{key}' if key else None, vehicle=vehicle,
                         payment_method=method, reference=reference, description=note or f'Payment to {garage.name}')
-        _post_account_txn(org, user, on_date, 'Expense', 'Garage Bill', garage.name, amount, method, reference, f'Payment to garage {garage.name}: {note}',
+        txn = _post_account_txn(org, user, on_date, 'Expense', 'Garage Bill', garage.name, amount, method, reference, f'Payment to garage {garage.name}: {note}',
                           vehicle.registration if vehicle else '', 'garage_payment', f'gpay-txn:{entry.pk}')
         audit(org, user, 'garage.payment', 'garage', garage.pk, after={'amount': amount, 'reference': reference, 'date': on_date})
+        fin_events.garage_payment(org, entry, txn, user)
         return entry, garage_balance(garage), False
 
 
@@ -116,10 +126,12 @@ def reverse_garage_payment(org, entry_id, user, reason=''):
         rev, _ = post(org, garage, G.EntryType.REVERSAL, -e.delta, date.today(), user, unique_key=f'gpay-rev:{e.pk}', vehicle=e.vehicle,
                       reference=e.reference, description=f'Reversal of payment #{e.pk}: {reason}'[:500], reverses=e)
         orig_txn = AccountTransaction.objects.filter(organization=org, idempotency_key=f'gpay-txn:{e.pk}').first()
+        rev_txn = None
         if orig_txn:
-            _post_account_txn(org, user, date.today(), 'Income', 'Reversal: Garage Bill', garage.name, orig_txn.amount, orig_txn.payment_method,
+            rev_txn = _post_account_txn(org, user, date.today(), 'Income', 'Reversal: Garage Bill', garage.name, orig_txn.amount, orig_txn.payment_method,
                               orig_txn.reference, f'Reversal of {orig_txn.transaction_id}: {reason}', orig_txn.vehicle_reg, 'garage_reversal', f'gpay-txn-rev:{e.pk}')
         audit(org, user, 'garage.payment.reverse', 'garage', garage.pk, reason=reason)
+        fin_events.garage_payment_reversed(org, e, rev_txn, user)
         return rev
 
 

@@ -49,6 +49,7 @@ RULES = [
     (r'^tasin-vehicle-search(/|$)', 'vehicle_search'),
     (r'^(tasin-alerts|custom-reminders)(/|$)', 'notifications'),
     (r'^(tasin-reports|reports|custom-report-builder)(/|$)', 'reports'),
+    (r'^(notify-status|notify-preview|payment-batches)$', ANY_MEMBER),   # handlers check the module of the money concerned
     (r'^tasin-settings/company$', ANY_MEMBER),          # company name/logo is needed on every screen
     (r'^tasin-settings(/|$)', 'settings'),
     (r'^backup(/|$)', 'settings'),

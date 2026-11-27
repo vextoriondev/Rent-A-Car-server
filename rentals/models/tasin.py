@@ -130,6 +130,7 @@ class Garage(models.Model):
     name = models.CharField(max_length=180)
     contact_person = models.CharField(max_length=180, blank=True, default='')
     mobile = models.CharField(max_length=40)
+    email = models.EmailField(blank=True, default='')
     address = models.TextField(blank=True, default='')
     garage_type = models.CharField(max_length=40, choices=GARAGE_TYPE_CHOICES, default='General')
     status = models.CharField(max_length=20, default='Active') # Active / Inactive

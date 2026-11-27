@@ -1,0 +1,479 @@
+"""Centralized financial notification engine.
+
+  financial service (inside its transaction) -> emit(...) -> FinancialEvent + one FinancialNotification per channel/audience
+  (the durable outbox) -> after commit: dispatch -> claim -> send -> record.
+
+Rules:
+  * the engine only reads money; it never computes or changes a balance;
+  * emit() runs in a savepoint: a bug here can never roll back or block a payment;
+  * one event per business transaction (unique event_key); inside `batch()` several operations for one party merge into one;
+  * what to send, to whom and in which mode is decided and stored at posting time; if the sending mode changes before the
+    message goes out it is cancelled, never redirected;
+  * no automatic retry after the provider may have been called.
+"""
+import contextlib
+import contextvars
+import logging
+import threading
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import IntegrityError, close_old_connections, transaction
+from django.db.models import F
+from django.utils import timezone
+from ..models import (AccountTransaction, CompanyProfile, FinancialEvent, FinancialNotification as N, NotifySequence, NotifySettings, SmsConfig)
+from ..models.sms import HARD_REQUEST_CAP
+from . import fin_templates as T
+from . import sms_alpha
+from .email_resend import resend_configured, send_email
+
+log = logging.getLogger(__name__)
+ROLE_OF_KIND = {'driver': 'driver', 'owner': 'owner', 'customer': 'client'}
+CATEGORY_DEFAULTS = {'fuel': True, 'custom': True, 'reversal': True, 'noncash': False}
+ROLES = ('driver', 'owner', 'client', 'vendor', 'admin')
+STALE_AFTER = timedelta(minutes=5)
+
+_batch = contextvars.ContextVar('fin_notify_batch', default=None)
+_request_events = contextvars.ContextVar('fin_notify_request_events', default=None)
+
+
+def get_settings(org) -> NotifySettings:
+    return NotifySettings.objects.get_or_create(organization=org)[0]
+
+
+def category_on(ns, name) -> bool:
+    return bool((ns.categories or {}).get(name, CATEGORY_DEFAULTS[name]))
+
+
+def channel_on(ns, role, channel) -> bool:
+    return bool(((ns.channels or {}).get(role) or {}).get(channel, True))
+
+
+def valid_email(value: str) -> bool:
+    try:
+        validate_email(value or '')
+        return True
+    except ValidationError:
+        return False
+
+
+# ── emitting ────────────────────────────────────────────────────────────────
+def line(label, amount, cash=True):
+    return {'label': label, 'amount': str(Decimal(amount).quantize(Decimal('0.01'))), 'cash': cash}
+
+
+def emit(org, **spec):
+    """Record one business transaction and plan its notifications. Never raises. Returns the event, or None (duplicate / failure)."""
+    current = _batch.get()
+    if current is not None:
+        current.append((org, spec))
+        return None
+    try:
+        with transaction.atomic():
+            return _create(org, spec)
+    except IntegrityError:
+        log.info('Financial notification event already recorded: %s', spec.get('key'))
+    except Exception:
+        log.exception('Financial notification planning failed for %s; the financial transaction is unaffected', spec.get('key'))
+    return None
+
+
+@contextlib.contextmanager
+def batch(key, title='Combined payment'):
+    """Operations for ONE party posted inside this block become ONE combined event. Use inside the same transaction.atomic()."""
+    items = []
+    token = _batch.set(items)
+    try:
+        yield items
+    finally:
+        _batch.reset(token)
+    if not items:
+        return
+    org, first = items[0]
+    specs = [s for _, s in items]
+    same_party = len({(s.get('role'), getattr(s.get('party'), 'pk', None)) for s in specs}) == 1
+    if not same_party:
+        raise ValueError('A combined payment must involve exactly one financial party')
+    lines = [ln for s in specs for ln in (s.get('lines') or [line(s['title'], s['amount'], s['direction'] != 'noncash')])]
+    cash = [s for s in specs if s['direction'] in ('paid', 'received')]
+    directions = {s['direction'] for s in cash}
+    if len(directions) > 1:
+        raise ValueError('A combined payment cannot mix money paid and money received')
+    direction = directions.pop() if directions else 'noncash'
+    amount = sum((Decimal(s['amount']) for s in (cash or specs)), Decimal('0'))
+    flags = sorted({f for s in specs for f in s.get('flags', [])} - ({'noncash'} if cash else set()) - {'fuel', 'custom'})
+    last = specs[-1]
+    merged = dict(first, key=key, kind='combined', title=title, direction=direction, amount=amount, lines=lines, flags=flags,
+                  balance=last.get('balance') if len({s.get('balance_label') for s in specs}) == 1 else None,
+                  balance_label=last.get('balance_label', '') if len({s.get('balance_label') for s in specs}) == 1 else '',
+                  txn_reference=next((s.get('txn_reference') for s in cash if s.get('txn_reference')), None), period='', invoice_number='')
+    emit(org, **merged)
+
+
+def _reference(org, wanted, txn_date):
+    """The existing account transaction id when it is unique in this organization; otherwise a sequence number FN-YYYY-NNNNNN."""
+    if wanted and AccountTransaction.objects.filter(organization=org, transaction_id=wanted).count() <= 1 \
+            and not FinancialEvent.objects.filter(organization=org, reference=wanted).exists():
+        return wanted
+    year = txn_date.year
+    NotifySequence.objects.get_or_create(organization=org, year=year)
+    NotifySequence.objects.filter(organization=org, year=year).update(last=F('last') + 1)   # row lock held until commit
+    return f'FN-{year}-{NotifySequence.objects.get(organization=org, year=year).last:06d}'
+
+
+def _create(org, spec):
+    if FinancialEvent.objects.filter(organization=org, event_key=spec['key']).exists():
+        return None
+    original = None
+    if spec.get('original_key'):
+        original = FinancialEvent.objects.filter(organization=org, event_key=spec['original_key']).first()
+    if original is None and spec.get('original_key'):   # the item may have been posted inside a combined payment
+        original = FinancialEvent.objects.filter(organization=org, kind='combined', lines__icontains=f'"{spec["original_key"]}"').first()
+    party, garage = spec.get('party'), spec.get('garage')
+    role = spec.get('role') or ''
+    if party is not None and party.organization_id != org.pk:
+        raise ValueError('party belongs to another organization')
+    if garage is not None and garage.organization_id != org.pk:
+        raise ValueError('garage belongs to another organization')
+    txn_date = spec.get('txn_date') or timezone.localdate()
+    if isinstance(txn_date, str):
+        from datetime import date
+        txn_date = date.fromisoformat(txn_date)
+    user = spec.get('user')
+    event = FinancialEvent.objects.create(
+        organization=org, event_key=spec['key'][:160], reference=_reference(org, spec.get('txn_reference'), txn_date), kind=spec['kind'],
+        module=spec['module'], title=spec['title'][:160], direction=spec['direction'], amount=Decimal(spec['amount']), role=role,
+        party=party, garage=garage, party_name=(party.name if party else garage.name if garage else spec.get('party_name', ''))[:180],
+        vehicle_reg=(spec.get('vehicle_reg') or '')[:64], invoice_number=spec.get('invoice_number', ''), period=spec.get('period', ''),
+        method=(spec.get('method') or '')[:40], source_reference=(spec.get('source_reference') or '')[:120], txn_date=txn_date,
+        lines=spec.get('lines') or [], balance=spec.get('balance'), balance_label=spec.get('balance_label', ''), flags=list(spec.get('flags', [])),
+        original=original, original_reference=original.reference if original else '',
+        created_by=user if getattr(user, 'pk', None) else None)
+    ids = _plan(event)
+    seen = _request_events.get()
+    if seen is not None:
+        seen.append(event.pk)
+    dispatch(ids)
+    return event
+
+
+# ── planning ────────────────────────────────────────────────────────────────
+def _template_key(ev):
+    if 'reversal' in ev.flags:
+        return 'party.reversal'
+    if ev.kind == 'combined':
+        return 'party.combined'
+    if ev.direction == 'noncash':
+        return 'party.noncash'
+    if ev.direction == 'received':
+        return 'client.received' if ev.role == 'client' else 'party.received'
+    if ev.role == 'driver':
+        return {'driver_salary': 'driver.salary', 'driver_advance': 'driver.advance', 'driver_fuel': 'driver.fuel'}.get(ev.kind, 'driver.paid')
+    return {'owner': 'owner.paid', 'client': 'client.paid', 'vendor': 'vendor.paid'}.get(ev.role, 'driver.paid')
+
+
+DIRECTION_LABEL = {'paid': 'Paid', 'received': 'Received', 'noncash': 'Recorded (no money moved)', 'reversed': 'Reversed',
+                   'expense': 'Expense paid', 'transfer': 'Internal transfer'}
+
+
+def _values(ev, contact):
+    cash = [x for x in ev.lines]
+    deducted = sum((Decimal(x['amount']) for x in ev.lines if not x['cash'] and 'deduct' in x['label'].lower()), Decimal('0'))
+    return {
+        'party_name': ev.party_name, 'party_role': ev.role.title() if ev.role else ('Payee' if ev.party_name else ''), 'title': ev.title, 'amount': T.tk(ev.amount),
+        'action': 'received from you' if ev.direction == 'received' else ('paid' if ev.direction == 'paid' else 'recorded'),
+        'direction_label': DIRECTION_LABEL.get(ev.direction, ev.direction), 'reference': ev.reference, 'original_reference': ev.original_reference,
+        'period': ev.period, 'invoice_number': ev.invoice_number, 'vehicle': ev.vehicle_reg, 'method': ev.method, 'date': ev.txn_date.strftime('%d %b %Y'),
+        'balance': T.tk(ev.balance) if ev.balance is not None else '', 'balance_label': ev.balance_label if ev.balance is not None else '',
+        'breakdown': '; '.join(f"{x['label']} {T.tk(x['amount'])}" for x in cash) if len(cash) > 1 else '',
+        'deducted': T.tk(deducted) if deducted else '', 'contact': contact,
+    }
+
+
+def _contacts(ev):
+    """(name, phone, email, opted_out_sms, opted_out_email) of the financial party. Never anyone else's."""
+    if ev.party_id:
+        p = ev.party
+        explicit = p.consent_updated_at is not None
+        return p.name, p.phone, p.email, explicit and not p.consent_sms, explicit and not p.consent_email
+    if ev.garage_id:
+        return ev.garage.name, ev.garage.mobile, ev.garage.email, False, False
+    return ev.party_name, '', '', False, False
+
+
+def channel_decision(org, ns, cfg, *, role, channel, audience, phone='', email='', flags=(), opted_out=False, has_record=True):
+    """The single place that decides whether one message may go out. Returns (reason_to_skip or '', intended, destination, mode)."""
+    mode = sms_alpha.effective_mode_for_notify(cfg)
+    raw = phone if channel == 'sms' else email
+    if mode == 'disabled':
+        return 'Notifications are in Disabled mode (or the master switch is off / Live is not active).', raw, '', ''
+    if channel == 'sms' and not cfg.enabled:
+        return 'SMS is switched off.', raw, '', mode
+    if channel == 'email' and not ns.email_enabled:
+        return 'Email notifications are switched off.', raw, '', mode
+    names = {'noncash': 'Non-cash posting', 'reversal': 'Reversal', 'fuel': 'Fuel and gas', 'custom': 'Custom transaction'}
+    for f in flags:
+        if f in CATEGORY_DEFAULTS and not category_on(ns, f):
+            return f'{names[f]} notifications are switched off.', raw, '', mode
+    if not channel_on(ns, 'admin' if audience == 'admin' else role, channel):
+        return f'{"Admin" if audience == "admin" else role.title()} {channel.upper()} notifications are switched off.', raw, '', mode
+    who = 'admin' if audience == 'admin' else role
+    if not has_record:
+        return 'No linked party record: this entry only has a typed name, so there is no registered contact.', raw, '', mode
+    if opted_out:
+        return f'The {who} has opted out of {channel.upper()} messages.', raw, '', mode
+    if not (raw or '').strip():
+        return f'No {"mobile number" if channel == "sms" else "email address"} on record for the {who}.', raw, '', mode
+    if channel == 'sms':
+        norm = sms_alpha.normalize_number(raw)
+        if not norm:
+            return f'The {who} mobile number is not a valid Bangladesh mobile number.', raw, '', mode
+        intended = norm
+        test_to = sms_alpha.normalize_number(cfg.test_recipient)
+    else:
+        if not valid_email(raw.strip()):
+            return f'The {who} email address is not valid.', raw, '', mode
+        intended = raw.strip()
+        test_to = ns.test_email.strip() if valid_email(ns.test_email.strip()) else ''
+        if not resend_configured():
+            return 'The email provider is not configured on the server (RESEND_API_KEY and EMAIL_FROM_ADDRESS).', intended, '', mode
+    if mode == 'test':
+        if not test_to:
+            return f'No valid test {"mobile number" if channel == "sms" else "email address"} is saved.', intended, '', mode
+        return '', intended, test_to, mode
+    return '', intended, intended, mode
+
+
+def _plan(ev):
+    org = ev.organization
+    ns, cfg = get_settings(org), sms_alpha.get_config(org)
+    company = CompanyProfile.objects.filter(organization=org).first()
+    company_name = (company.company_name if company else '') or 'TASIN ENTERPRISE'
+    info = {k: getattr(company, k, '') for k in ('address', 'phone', 'email')} if company else {}
+    targets = []
+    if ev.role and (ev.party_id or ev.garage_id or ev.party_name):
+        targets.append('party')
+    targets.append('admin')
+    ids = []
+    for audience in targets:
+        if audience == 'party':
+            name, phone, email, opt_sms, opt_email = _contacts(ev)
+            key, contact = _template_key(ev), getattr(ns, f'{ev.role}_contact', '')
+            has_record = bool(ev.party_id or ev.garage_id)
+        else:
+            name, phone, email, opt_sms, opt_email = 'Admin', ns.admin_phone, ns.admin_email, False, False
+            key, contact, has_record = 'admin.alert', '', True
+        sms_tpl, subject_tpl, intro_tpl, version = T.effective(org, key)
+        values = _values(ev, contact)
+        if audience == 'admin' and 'reversal' in ev.flags:
+            values['title'] = f'{ev.title}' + (f' of {ev.original_reference}' if ev.original_reference else '')
+        for channel in ('sms', 'email'):
+            reason, intended, dest, mode = channel_decision(
+                org, ns, cfg, role=ev.role or 'admin', channel=channel, audience=audience, phone=phone, email=email, flags=ev.flags,
+                opted_out=opt_sms if channel == 'sms' else opt_email, has_record=has_record)
+            label = '[TEST] ' if mode == 'test' else ''
+            text = label + T.render(sms_tpl, values)
+            subject = html = ''
+            if channel == 'email':
+                subject = label + T.render(subject_tpl, values)
+                intro = T.render(intro_tpl, values)
+                rows = [('Transaction reference', ev.reference), ('Transaction date', values['date']), ('Recorded at', timezone.localtime(ev.created_at).strftime('%d %b %Y %H:%M')),
+                        ('Transaction type', ev.title), ('Direction', values['direction_label']), ('Amount', f"Tk {values['amount']}"), ('Payment method', ev.method),
+                        ('Vehicle', ev.vehicle_reg), ('Period', ev.period), ('Invoice', ev.invoice_number), ('Original reference', ev.original_reference),
+                        (ev.balance_label, f"Tk {values['balance']}" if values['balance'] else '')]
+                if audience == 'admin':
+                    rows.insert(3, ('Party', f"{values['party_role']}: {ev.party_name}" if ev.party_name else ''))
+                items = [(x['label'] + ('' if x['cash'] else ' (no cash)'), T.tk(x['amount'])) for x in ev.lines] if len(ev.lines) > 1 else []
+                help_line = f"{'Billing' if ev.role == 'client' else 'Accounts contact'}: {contact}" if contact else ''
+                html = T.email_html(company_name, info, ev.title, name or ev.party_name, intro, rows, items, values['amount'] if items else '', help_line, mode == 'test')
+                text = label + f'{company_name}\n\nDear {name},\n{intro}\n\n' + '\n'.join(f'{k}: {v}' for k, v in rows if v) \
+                       + ('\n\nBreakdown:\n' + '\n'.join(f'- {k}: Tk {v}' for k, v in items) if items else '') + (f'\n\n{help_line}' if help_line else '')
+            row = N.objects.create(
+                event=ev, organization=org, channel=channel, audience=audience, role=ev.role if audience == 'party' else 'admin',
+                recipient_name=(name or '')[:180], intended=(intended or '')[:254], destination=dest, mode=mode, template_key=key,
+                template_version=version, subject=subject[:250], message=text, html=html,
+                segments=sms_alpha.sms_stats(text)['segments'] if channel == 'sms' else 0,
+                status=N.Status.SKIPPED if reason else N.Status.PENDING, reason=reason)
+            if not reason:
+                ids.append(row.pk)
+    return ids
+
+
+# ── dispatch and worker ─────────────────────────────────────────────────────
+def dispatch(ids):
+    """After commit, hand the rows to a background thread. The rows are already durable: if the process dies, the worker
+    (`manage.py process_notifications`) or the next dispatch picks them up."""
+    if not ids:
+        return
+    mode = settings.NOTICE_DELIVERY
+
+    def go():
+        if mode == 'off':
+            return
+        if mode == 'inline':
+            for i in ids:
+                _safe_process(i)
+            return
+
+        def work():
+            try:
+                for i in ids:
+                    _safe_process(i)
+                process_pending(older_than=timedelta(seconds=60))   # self-heal anything an earlier process left behind
+            finally:
+                close_old_connections()
+        threading.Thread(target=work, daemon=True, name='fin-notify').start()
+    transaction.on_commit(go)
+
+
+def _safe_process(pk):
+    try:
+        process_one(pk)
+    except Exception:
+        log.exception('Financial notification %s crashed', pk)
+
+
+def claim(pk):
+    """Atomically move one row from pending to processing. Only one worker can win."""
+    token = str(uuid.uuid4())
+    won = N.objects.filter(pk=pk, status=N.Status.PENDING).update(status=N.Status.PROCESSING, claim_token=token, claimed_at=timezone.now())
+    return token if won else None
+
+
+def _finish(row, status, reason='', retryable=False):
+    row.status, row.reason, row.retryable = status, reason, retryable
+    row.save()
+    return status
+
+
+def _live_limit_reached(ns, org):
+    now = timezone.localtime()
+    sent = N.objects.filter(organization=org, channel='sms', mode='live', provider_called_at__isnull=False)
+    day = sent.filter(provider_called_at__gte=now.replace(hour=0, minute=0, second=0, microsecond=0)).count()
+    month = sent.filter(provider_called_at__gte=now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)).count()
+    if day >= ns.live_daily_limit:
+        return f'The daily live SMS limit ({ns.live_daily_limit}) has been reached.'
+    if month >= ns.live_monthly_limit:
+        return f'The monthly live SMS limit ({ns.live_monthly_limit}) has been reached.'
+    return ''
+
+
+def process_one(pk):
+    token = claim(pk)
+    if not token:
+        return None
+    row = N.objects.select_related('organization').get(pk=pk)
+    org = row.organization
+    ns, cfg = get_settings(org), sms_alpha.get_config(org)
+    mode = sms_alpha.effective_mode_for_notify(cfg)
+    if mode != row.mode:
+        return _finish(row, N.Status.CANCELLED, 'The sending mode changed before this message went out; it was not sent.')
+    if mode == 'test':      # re-resolve the test destination: it must never be anything else
+        want = sms_alpha.normalize_number(cfg.test_recipient) if row.channel == 'sms' else ns.test_email.strip()
+        if row.destination != want:
+            return _finish(row, N.Status.CANCELLED, 'The test destination changed before this message went out; it was not sent.')
+    if (row.channel == 'sms' and not cfg.enabled) or (row.channel == 'email' and not ns.email_enabled):
+        return _finish(row, N.Status.CANCELLED, 'The channel was switched off before this message went out.')
+    return _send_sms(row, ns, cfg) if row.channel == 'sms' else _send_email(row, ns)
+
+
+def _send_sms(row, ns, cfg):
+    key, _ = sms_alpha.get_api_key(cfg)
+    if not key:
+        return _finish(row, N.Status.SKIPPED, 'No Alpha SMS API key is configured.')
+    if ns.masking_required and not (cfg.sender_id and ns.sender_id_approved):
+        return _finish(row, N.Status.SKIPPED, 'Masking is required but no approved Sender ID is configured. Nothing was sent as non-masking.')
+    if row.mode == 'test':
+        cap = min(cfg.max_requests, HARD_REQUEST_CAP)
+        if SmsConfig.objects.filter(pk=cfg.pk, requests_used__lt=cap).update(requests_used=F('requests_used') + 1) != 1:
+            return _finish(row, N.Status.SKIPPED, f'Test request limit ({cap}) reached; nothing was sent.')
+    else:
+        limit = _live_limit_reached(ns, row.organization)
+        if limit:
+            return _finish(row, N.Status.SKIPPED, limit)
+        SmsConfig.objects.filter(pk=cfg.pk).update(requests_used=F('requests_used') + 1)
+    row.provider, row.attempts, row.provider_called_at = 'alpha', row.attempts + 1, timezone.now()
+    row.save(update_fields=['provider', 'attempts', 'provider_called_at'])   # committed before the call: a crash now means "unknown", not "send again"
+    result = sms_alpha.transmit(key, row.destination, row.message, cfg.sender_id, ns.content_id)
+    row.provider_response = result['raw']
+    if result['ambiguous']:
+        return _finish(row, N.Status.UNKNOWN, f'Outcome uncertain, not retried (the SMS may have been submitted): {result["error"]}')
+    if result['error']:
+        return _finish(row, N.Status.FAILED, result['error'], retryable=True)
+    row.provider_id, row.submitted_at = result['request_id'], timezone.now()
+    return _finish(row, N.Status.SUBMITTED)
+
+
+def _send_email(row, ns):
+    row.provider, row.attempts, row.provider_called_at = 'resend', row.attempts + 1, timezone.now()
+    row.save(update_fields=['provider', 'attempts', 'provider_called_at'])
+    r = send_email(row.destination, row.subject, row.message, html=row.html, reply_to=ns.email_reply_to, from_name=ns.email_sender_name)
+    if r.sent:
+        row.provider_id, row.submitted_at = r.message_id, timezone.now()
+        return _finish(row, N.Status.SUBMITTED)       # accepted by the provider; this is not proof of delivery
+    if r.error.startswith('Could not reach'):
+        return _finish(row, N.Status.UNKNOWN, f'Outcome uncertain, not retried: {r.error}')
+    return _finish(row, N.Status.FAILED, r.error, retryable=True)
+
+
+def recover_stale(now=None):
+    """Rows stuck in `processing` after a crash: not yet sent to the provider -> queued again; possibly sent -> unknown."""
+    cutoff = (now or timezone.now()) - STALE_AFTER
+    stuck = N.objects.filter(status=N.Status.PROCESSING, claimed_at__lt=cutoff)
+    unknown = stuck.filter(provider_called_at__isnull=False).update(status=N.Status.UNKNOWN, reason='The process stopped during sending. It may have been sent, so it is not retried.')
+    requeued = stuck.filter(provider_called_at__isnull=True).update(status=N.Status.PENDING, claim_token='', claimed_at=None)
+    return requeued, unknown
+
+
+def process_pending(limit=50, older_than=timedelta(0)):
+    recover_stale()
+    ids = list(N.objects.filter(status=N.Status.PENDING, created_at__lte=timezone.now() - older_than).order_by('id').values_list('pk', flat=True)[:limit])
+    for i in ids:
+        _safe_process(i)
+    return len(ids)
+
+
+def retry(row):
+    """Manual retry, only after a definite refusal (so a duplicate delivery cannot happen)."""
+    updated = N.objects.filter(pk=row.pk, status=N.Status.FAILED, retryable=True).update(
+        status=N.Status.PENDING, retryable=False, reason='', claim_token='', claimed_at=None, provider_called_at=None)
+    if updated:
+        dispatch([row.pk])
+    return bool(updated)
+
+
+def check_delivery(row):
+    """Alpha report for an SMS. Email acceptance has no delivery report here, so it stays 'submitted'."""
+    if row.channel != 'sms' or not row.provider_id:
+        raise sms_alpha.SmsBlocked('no_request', 'There is no provider delivery report for this notification.')
+    state, raw, err = sms_alpha.delivery_report(row.organization, row.provider_id)
+    row.checked_at, row.delivery_raw = timezone.now(), raw
+    if err:
+        row.reason = f'Delivery report: {err}'[:300]
+    elif state == 'delivered':
+        row.status, row.delivered_at = N.Status.DELIVERED, timezone.now()
+    elif state == 'failed':
+        row.status, row.reason = N.Status.FAILED, f'Provider reports: {raw}'
+    row.save()
+    return row
+
+
+# ── request tracking (so screens can show what a payment queued) ────────────
+class FinancialEventHeaderMiddleware:
+    """Adds `X-Financial-Events: <ids>` to a response whose request recorded financial events. No contact data is exposed."""
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        token = _request_events.set([])
+        try:
+            response = self.get_response(request)
+            ids = _request_events.get()
+            if ids and response.status_code < 400:
+                response['X-Financial-Events'] = ','.join(str(i) for i in ids[:20])
+            return response
+        finally:
+            _request_events.reset(token)

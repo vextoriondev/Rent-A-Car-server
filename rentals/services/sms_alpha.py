@@ -1,24 +1,11 @@
-"""Alpha SMS (https://www.alpha.net.bd/SMS/API/) notifications for clients and drivers.
+"""Alpha SMS (https://www.alpha.net.bd/SMS/API/): transport, key handling, test-mode request budget and delivery reports.
 
 Documented contract used here:
-  send     POST https://api.sms.net.bd/sendsms  form fields api_key, msg, to [, sender_id]  -> {"error":0,"msg":..,"data":{"request_id":N}}
-  report   GET  https://api.sms.net.bd/report/request/{id}/?api_key=...                      -> data.request_status, data.recipients[].status
-  balance  GET  https://api.sms.net.bd/user/balance/?api_key=...                            (connection check + balance; sends nothing)
-`error` 0 is success; anything else is a failure (400/403/404/405/409 common, 410-417/420 send errors).
-
-Business events (separate on purpose):
-  client_booking      a new duty/booking is created and confirmed (status Scheduled or Running)         -> the client
-  driver_assignment   a driver is newly set on a confirmed duty: at creation, or later replacing/adding   -> that driver
-Nothing else sends: views, refreshes, other edits and re-saving the same driver never reach this module.
-
-Hard rules, enforced here and not in the screen:
-  * Disabled mode (or the master switch off) sends nothing; Test mode sends every message to the configured test number only;
-    Live mode needs the server flag SMS_LIVE_ALLOWED, an explicit admin confirmation, and is never the default;
-  * a missing/invalid registered number skips that one SMS with a recorded reason; no fallback to any other number;
-  * test mode: at most HARD_REQUEST_CAP (6) send attempts ever, failed ones included, counted atomically *before* the HTTP call
-    (a crash or restart cannot give a free attempt). No automatic retry, ever (a timeout may still have submitted the SMS);
-  * one decision per business event (unique `dedupe_key`), claimed before anything is sent;
-  * the API key never reaches a response, a log line or a stored response body.
+  send     POST https://api.sms.net.bd/sendsms  form fields api_key, msg, to [, sender_id, content_id] -> {"error":0,"data":{"request_id":N}}
+  report   GET  https://api.sms.net.bd/report/request/{id}/?api_key=...  -> data.request_status, data.recipients[].status
+  balance  GET  https://api.sms.net.bd/user/balance/?api_key=...        (connection check; sends nothing)
+Business messaging lives in services/finnotify.py. Booking and driver-assignment SMS were removed at the client's request:
+nothing here reacts to duties. The API key never reaches a response, a log line or a stored body.
 """
 import base64
 import hashlib
@@ -26,15 +13,13 @@ import json
 import logging
 import math
 import re
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from django.conf import settings
-from django.db import IntegrityError, close_old_connections, transaction
 from django.db.models import F, Q
 from django.utils import timezone
-from ..models import Duty, SmsConfig, SmsLog
+from ..models import SmsConfig, SmsLog
 from ..models.sms import HARD_REQUEST_CAP
 
 log = logging.getLogger(__name__)
@@ -43,8 +28,7 @@ REPORT_URL = 'https://api.sms.net.bd/report/request/{id}/'
 BALANCE_URL = 'https://api.sms.net.bd/user/balance/'
 TIMEOUT = 10
 LIVE_PHRASE = 'ENABLE LIVE SMS'
-EVENT_CLIENT, EVENT_DRIVER, EVENT_TEST = 'client_booking', 'driver_assignment', 'test'
-CONFIRMED = ('Scheduled', 'Running')      # a duty in any other status is not a confirmed booking
+EVENT_TEST = 'test'
 ERROR_TEXT = {
     400: 'Missing or invalid parameter', 403: 'No permission for this request', 404: 'Resource not found', 405: 'API key missing or not authorised',
     409: 'Unknown error at Alpha', 410: 'Account expired', 411: 'Reseller account expired or suspended', 412: 'Invalid schedule',
@@ -52,31 +36,13 @@ ERROR_TEXT = {
 }
 
 # ── templates ────────────────────────────────────────────────────────────────
-# {placeholder} is replaced from the database. [ ... ] marks an optional part: it is dropped completely when any placeholder
-# inside it is empty, so a missing driver/time/location never leaves "None", "undefined" or a dangling label.
-DEFAULT_TEMPLATES = {
-    'client': ('TASIN ENTERPRISE: Dear {client_name}, your booking {booking_reference} is confirmed. Vehicle: {vehicle_registration}'
-               '[. Driver: {driver_name}][, {driver_phone}]. Date: {booking_date}[, Time: {pickup_time}]. Thank you.'),
-    'driver': ('TASIN ENTERPRISE: Dear {driver_name}, new duty {duty_reference} assigned.[ Client: {client_name}.] Vehicle: {vehicle_registration}.'
-               ' Date: {duty_date}[, Time: {pickup_time}].[ Pickup: {pickup_location}.][ Destination: {destination}.]'),
-}
-PLACEHOLDERS = ('client_name', 'booking_reference', 'duty_reference', 'vehicle_registration', 'driver_name', 'driver_phone',
-                'booking_date', 'duty_date', 'pickup_time', 'pickup_location', 'destination')
-DEMO_VALUES = {
-    'client_name': 'Rahim Uddin', 'booking_reference': 'DTY-101', 'duty_reference': 'DTY-101', 'vehicle_registration': 'DHAKA METRO GA 11-2233',
-    'driver_name': 'Karim Mia', 'driver_phone': '01711000002', 'booking_date': '25 Dec 2026', 'duty_date': '25 Dec 2026',
-    'pickup_time': '09:30', 'pickup_location': 'Gulshan 2, Dhaka', 'destination': 'Hazrat Shahjalal Airport',
-}
+# {placeholder} is replaced from real data. [ ... ] marks an optional part, dropped completely when any value inside it is empty.
 _PH = re.compile(r'\{(\w+)\}')
 _OPT = re.compile(r'\[([^\[\]]*)\]')
 MAX_CHARS = 800   # Alpha: long SMS up to 800 characters
 
 _GSM7 = set("@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà")
 _GSM7_EXT = set('^{}\\[~]|€')
-
-
-def unknown_placeholders(template: str) -> list[str]:
-    return sorted({n for n in _PH.findall(template or '') if n not in PLACEHOLDERS})
 
 
 def render(template: str, values: dict) -> str:
@@ -98,19 +64,6 @@ def sms_stats(text: str) -> dict:
     single, multi = (160, 153) if gsm else (70, 67)
     segments = 0 if units == 0 else 1 if units <= single else math.ceil(units / multi)
     return {'chars': len(text), 'encoding': 'GSM-7' if gsm else 'Unicode', 'segments': segments, 'tooLong': len(text) > MAX_CHARS}
-
-
-def effective_template(cfg, kind: str) -> str:
-    return ((cfg.client_template if kind == 'client' else cfg.driver_template) or '').strip() or DEFAULT_TEMPLATES[kind]
-
-
-def preview(template: str, kind: str) -> dict:
-    tpl = (template or '').strip() or DEFAULT_TEMPLATES[kind]
-    text = render(tpl, DEMO_VALUES)
-    out = {'text': text, 'unknown': unknown_placeholders(tpl), **sms_stats(text)}
-    if kind == 'client':   # what a client sees when no driver is assigned yet
-        out['textNoDriver'] = render(tpl, {**DEMO_VALUES, 'driver_name': '', 'driver_phone': ''})
-    return out
 
 
 class SmsBlocked(Exception):
@@ -177,26 +130,22 @@ def view(cfg) -> dict:
     cap = min(cfg.max_requests, HARD_REQUEST_CAP)
     return {
         'provider': 'Alpha SMS', 'keyConfigured': source != 'none', 'keySource': source, 'senderId': cfg.sender_id,
-        'enabled': cfg.enabled, 'mode': cfg.mode, 'effectiveMode': effective_mode(cfg),
+        'enabled': cfg.enabled, 'mode': cfg.mode, 'effectiveMode': effective_mode_for_notify(cfg),
         'testRecipient': cfg.test_recipient, 'testMode': cfg.mode == SmsConfig.Mode.TEST,
-        'notifyClientBooking': cfg.notify_client_booking, 'notifyDriverAssignment': cfg.notify_driver_assignment,
         'liveAllowedByServer': live_allowed(), 'liveConfirmedAt': cfg.live_confirmed_at.isoformat() if cfg.live_confirmed_at else None,
         'livePhrase': LIVE_PHRASE,
-        'clientTemplate': (cfg.client_template or '').strip() or DEFAULT_TEMPLATES['client'], 'driverTemplate': (cfg.driver_template or '').strip() or DEFAULT_TEMPLATES['driver'],
-        'defaultTemplates': DEFAULT_TEMPLATES, 'placeholders': list(PLACEHOLDERS),
         'maxRequests': cap, 'requestsUsed': cfg.requests_used, 'remaining': max(cap - cfg.requests_used, 0), 'balance': cfg.last_balance,
         'connection': {'status': 'not_checked' if cfg.last_check_ok is None else ('connected' if cfg.last_check_ok else 'failed'),
                        'checkedAt': cfg.last_check_at.isoformat() if cfg.last_check_at else None, 'message': cfg.last_check_msg},
     }
 
 
-def effective_mode(cfg) -> str:
-    """What will really happen: 'disabled' unless the master switch is on and the mode is test, or live with every live guard satisfied."""
-    if not cfg.enabled or cfg.mode == SmsConfig.Mode.DISABLED:
-        return 'disabled'
+def effective_mode_for_notify(cfg) -> str:
+    """The sending mode that really applies to every channel: 'disabled' unless Test, or Live with every live guard satisfied.
+    (`enabled` is the separate SMS master switch; email has its own switch.)"""
     if cfg.mode == SmsConfig.Mode.LIVE:
         return 'live' if (live_allowed() and cfg.live_confirmed_at) else 'disabled'
-    return 'test'
+    return 'test' if cfg.mode == SmsConfig.Mode.TEST else 'disabled'
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -324,116 +273,48 @@ def send_test(org, user=None) -> SmsLog:
     return _submit(row, cfg, to, key, capped=True)
 
 
-# ── events ───────────────────────────────────────────────────────────────────
-def _values(duty, client, driver) -> dict:
-    return {
-        'client_name': (client.name if client else duty.client_name) or '', 'booking_reference': duty.duty_id, 'duty_reference': duty.duty_id,
-        'vehicle_registration': duty.vehicle.registration if duty.vehicle_id else duty.vehicle_reg,
-        'driver_name': driver.name if driver else '', 'driver_phone': local_number(normalize_number(driver.phone)) if driver else '',
-        'booking_date': duty.date.strftime('%d %b %Y'), 'duty_date': duty.date.strftime('%d %b %Y'),
-        'pickup_time': duty.start_time, 'pickup_location': duty.pickup_location, 'destination': duty.destination,
-    }
+# ── one provider call, used by the financial notification engine ────────────
+def transmit(key, to, message, sender_id='', content_id='') -> dict:
+    """Exactly one documented send request -> {error, ambiguous, request_id, raw}. Never retries."""
+    fields = {'api_key': key, 'msg': message, 'to': to}
+    if sender_id:
+        fields['sender_id'] = sender_id      # only an approved Sender ID the admin entered; never invented
+    if content_id:
+        fields['content_id'] = content_id
+    status, data, raw, terr = _post(SEND_URL, fields, key)
+    err = _failure(data, status, terr)
+    # no readable answer (timeout, dropped connection, garbage) means the provider may still have accepted the SMS
+    ambiguous = bool(terr) or (bool(err) and not isinstance(data, dict))
+    rid = ''
+    if not err and isinstance(data.get('data'), dict):
+        rid = str(data['data'].get('request_id') or '')
+    return {'error': err, 'ambiguous': ambiguous, 'request_id': rid, 'raw': raw}
 
 
-def _resolve_party(duty, kind):
-    """(party, reason). The registered client/driver of this duty, inside the duty's own organization. No fallback to anyone else."""
-    party = duty.client if kind == 'client' else duty.driver
-    want = 'customer' if kind == 'client' else 'driver'
-    if not party:
-        return None, ('No registered client is linked to this booking.' if kind == 'client' else 'No registered driver is assigned to this duty.')
-    if party.organization_id != duty.organization_id or party.kind != want:
-        return None, f'The linked {kind} record does not belong to this organization or is not a {kind}.'
-    return party, ''
+def _report_state(raw_status: str) -> str:
+    low = raw_status.lower()
+    if 'deliver' in low and 'undeliver' not in low:
+        return 'delivered'
+    if any(w in low for w in ('fail', 'reject', 'undeliver', 'error', 'expired', 'block')):
+        return 'failed'
+    if low in ('sent', 'complete', 'completed', 'pending', 'queued', 'processing'):
+        return 'sent'    # handed to the carrier; the report does not say it reached the handset
+    return 'unknown'
 
 
-def _event(duty, kind, driver_pk=None):
-    """Record one decision for (duty, kind) and send at most one SMS. Returns the SmsLog row, or None for a duplicate."""
-    cfg = get_config(duty.organization)
-    party, reason = _resolve_party(duty, kind)
-    event = EVENT_CLIENT if kind == 'client' else EVENT_DRIVER
-    key = f'{event}:{duty.pk}' if kind == 'client' else f'{event}:{duty.pk}:{party.pk if party else driver_pk or 0}'
-    client = duty.client if (duty.client_id and duty.client.organization_id == duty.organization_id) else None
-    driver = party if kind == 'driver' else (duty.driver if (duty.driver_id and duty.driver.organization_id == duty.organization_id and duty.driver.kind == 'driver') else None)
-    message = render(effective_template(cfg, kind), _values(duty, client, driver))
-    raw_phone = party.phone if party else ''
-    try:
-        with transaction.atomic():
-            row = SmsLog.objects.create(
-                organization=duty.organization, event=event, duty=duty, duty_code=duty.duty_id, dedupe_key=key, message=message,
-                recipient_type=kind, recipient_name=(party.name if party else (duty.client_name if kind == 'client' else duty.driver_name)) or '',
-                intended_number=(raw_phone or '')[:32], state=SmsLog.State.QUEUED)
-    except IntegrityError:
-        return None   # this event already has its one decision
-    mode = effective_mode(cfg)
-    row.mode = mode if mode != 'disabled' else (cfg.mode if cfg.mode != 'disabled' else '')
-    row.save(update_fields=['mode'])
-    if not cfg.enabled or cfg.mode == SmsConfig.Mode.DISABLED:
-        return _skip(row, 'SMS notifications are switched off (Disabled mode).')
-    if (kind == 'client' and not cfg.notify_client_booking) or (kind == 'driver' and not cfg.notify_driver_assignment):
-        return _skip(row, f'The {"Client Booking Confirmation" if kind == "client" else "Driver Duty Assignment"} notification is switched off.')
-    if cfg.mode == SmsConfig.Mode.LIVE and mode != 'live':
-        return _skip(row, 'Live Recipient Mode is not active: it is locked on this server or has not been confirmed by an admin.')
-    if not party:
-        return _skip(row, reason)
-    intended = normalize_number(party.phone)
-    if not party.phone.strip():
-        return _skip(row, f'The {kind} has no mobile number on record.')
-    if not intended:
-        return _skip(row, f'The registered number "{party.phone[:20]}" is not a valid Bangladesh mobile number.')
-    row.intended_number = intended
-    if mode == 'test':
-        to = normalize_number(cfg.test_recipient)    # every message goes to the test number; the real number is never used
-        if not to:
-            return _skip(row, 'No valid Test Recipient number is saved.')
-    else:
-        to = intended
-    key_, _src = get_api_key(cfg)
-    if not key_:
-        return _skip(row, 'No API key is configured.')
-    row.save(update_fields=['intended_number'])
-    return _submit(row, cfg, to, key_, capped=(mode == 'test'))
-
-
-def on_duty_created(duty_pk: int) -> list:
-    """New confirmed booking: one client SMS, plus one driver SMS when a driver is already assigned. Two events, never more."""
-    duty = Duty.objects.select_related('organization', 'client', 'driver', 'vehicle').filter(pk=duty_pk).first()
-    if not duty or duty.status not in CONFIRMED:
-        return []
-    out = [_event(duty, 'client')]
-    if duty.driver_id:
-        out.append(_event(duty, 'driver', duty.driver_id))
-    return out
-
-
-def on_driver_assigned(duty_pk: int, driver_pk: int) -> list:
-    """A driver was newly set on an existing confirmed duty. Only that driver is told."""
-    duty = Duty.objects.select_related('organization', 'client', 'driver', 'vehicle').filter(pk=duty_pk).first()
-    if not duty or duty.status not in CONFIRMED or duty.driver_id != driver_pk:
-        return []
-    return [_event(duty, 'driver', driver_pk)]
-
-
-def _run_after_commit(fn, label):
-    def run():
-        try:
-            fn()
-        except Exception:
-            log.exception('SMS %s failed unexpectedly', label)   # messages carry no key, and the duty is already saved
-        finally:
-            if settings.NOTICE_DELIVERY == 'thread':
-                close_old_connections()
-    if settings.NOTICE_DELIVERY == 'thread':
-        transaction.on_commit(lambda: threading.Thread(target=run, daemon=True).start())
-    else:
-        transaction.on_commit(run)
-
-
-def schedule_duty_created(duty_pk: int):
-    _run_after_commit(lambda: on_duty_created(duty_pk), f'for new duty {duty_pk}')
-
-
-def schedule_driver_assigned(duty_pk: int, driver_pk: int):
-    _run_after_commit(lambda: on_driver_assigned(duty_pk, driver_pk), f'for driver {driver_pk} on duty {duty_pk}')
+def delivery_report(org, request_id):
+    """(state, raw_status, error) from Alpha's Report API. Read-only; not counted as an SMS request."""
+    key, _ = get_api_key(get_config(org))
+    if not key:
+        raise SmsBlocked('no_key', 'No API key is configured.')
+    status, data, _raw, terr = _get(REPORT_URL.format(id=urllib.parse.quote(str(request_id))), key)
+    err = _failure(data, status, terr)
+    if err:
+        return 'unknown', '', err
+    d = data.get('data') or {}
+    recips = d.get('recipients') or []
+    raw_status = str((recips[0].get('status') if recips else '') or d.get('request_status') or '')[:60]
+    return _report_state(raw_status), raw_status, ''
 
 
 # ── delivery report (read-only, not counted as an SMS request) ──────────────
@@ -454,15 +335,7 @@ def refresh_delivery(row: SmsLog) -> SmsLog:
     d = data.get('data') or {}
     recips = d.get('recipients') or []
     raw_status = str((recips[0].get('status') if recips else '') or d.get('request_status') or '')[:60]
-    low = raw_status.lower()
-    if 'deliver' in low and 'undeliver' not in low:
-        state = 'delivered'
-    elif any(w in low for w in ('fail', 'reject', 'undeliver', 'error', 'expired', 'block')):
-        state = 'failed'
-    elif low in ('sent', 'complete', 'completed', 'pending', 'queued', 'processing'):
-        state = 'sent'    # handed to the carrier; the report does not say it reached the handset
-    else:
-        state = 'unknown'
+    state = _report_state(raw_status)
     row.delivery_state, row.delivery_raw = state, raw_status
     row.save(update_fields=['delivery_state', 'delivery_raw', 'delivery_checked_at'])
     return row
