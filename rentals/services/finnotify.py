@@ -22,7 +22,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, close_old_connections, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 from ..models import (AccountTransaction, CompanyProfile, FinancialEvent, FinancialNotification as N, NotifySequence, NotifySettings, SmsConfig)
 from ..models.sms import HARD_REQUEST_CAP
@@ -232,6 +232,10 @@ def channel_decision(org, ns, cfg, *, role, channel, audience, phone='', email='
         if not norm:
             return f'The {who} mobile number is not a valid Bangladesh mobile number.', raw, '', mode
         intended = norm
+        if mode == 'test' and cfg.test_routing == SmsConfig.TestRouting.APPROVED:
+            if norm not in (cfg.approved_numbers or []):   # never redirected elsewhere: an unapproved number simply gets nothing
+                return f'The {who} mobile number is not on the approved test numbers list; nothing was sent.', intended, '', mode
+            return '', intended, norm, mode
         test_to = sms_alpha.normalize_number(cfg.test_recipient)
     else:
         if not valid_email(raw.strip()):
@@ -372,8 +376,11 @@ def process_one(pk):
     if mode != row.mode:
         return _finish(row, N.Status.CANCELLED, 'The sending mode changed before this message went out; it was not sent.')
     if mode == 'test':      # re-resolve the test destination: it must never be anything else
-        want = sms_alpha.normalize_number(cfg.test_recipient) if row.channel == 'sms' else ns.test_email.strip()
-        if row.destination != want:
+        if row.channel == 'sms' and cfg.test_routing == SmsConfig.TestRouting.APPROVED:
+            allowed = row.destination == row.intended and row.destination in (cfg.approved_numbers or [])
+        else:
+            allowed = row.destination == (sms_alpha.normalize_number(cfg.test_recipient) if row.channel == 'sms' else ns.test_email.strip())
+        if not allowed:
             return _finish(row, N.Status.CANCELLED, 'The test destination changed before this message went out; it was not sent.')
     if (row.channel == 'sms' and not cfg.enabled) or (row.channel == 'email' and not ns.email_enabled):
         return _finish(row, N.Status.CANCELLED, 'The channel was switched off before this message went out.')
@@ -453,12 +460,31 @@ def check_delivery(row):
     row.checked_at, row.delivery_raw = timezone.now(), raw
     if err:
         row.reason = f'Delivery report: {err}'[:300]
-    elif state == 'delivered':
+        row.save()
+        return row
+    if row.reason.startswith('Delivery report:'):
+        row.reason = ''          # an earlier failed lookup no longer applies
+    if state == 'delivered':
         row.status, row.delivered_at = N.Status.DELIVERED, timezone.now()
     elif state == 'failed':
         row.status, row.reason = N.Status.FAILED, f'Provider reports: {raw}'
     row.save()
     return row
+
+
+def check_pending_deliveries(limit=10, every=timedelta(seconds=60), window=timedelta(hours=24)):
+    """Worker step: ask Alpha for the report of recently submitted SMS. Read-only: sends nothing and uses no test request."""
+    now = timezone.now()
+    rows = N.objects.select_related('organization').filter(channel='sms', status=N.Status.SUBMITTED, submitted_at__gte=now - window) \
+        .exclude(provider_id='').filter(Q(checked_at__isnull=True) | Q(checked_at__lt=now - every)).order_by('id')[:limit]
+    done = 0
+    for row in rows:
+        try:
+            check_delivery(row)
+            done += 1
+        except Exception:
+            log.exception('Delivery check failed for notification %s', row.pk)
+    return done
 
 
 # ── request tracking (so screens can show what a payment queued) ────────────

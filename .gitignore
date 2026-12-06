@@ -19,3 +19,13 @@ Thumbs.db
 .neon
 .env.local
 node_modules/
+
+# local manual testing with real SMS (holds the encrypted key and real request count)
+local_sms_test.sqlite3*
+.local-run/
+db.sqlite3.before-local-sms-test.bak
+
+# QA demo workspace (persistent, local only)
+demo_workspace.sqlite3*
+.demo-run/
+demo_media/

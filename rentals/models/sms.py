@@ -14,6 +14,11 @@ class SmsConfig(models.Model):
     provider = models.CharField(max_length=20, default='alpha')
     api_key_enc = models.TextField(blank=True, default='')
     test_recipient = models.CharField(max_length=20, blank=True, default='')
+    class TestRouting(models.TextChoices):
+        REDIRECT = 'redirect', 'Send everything to the test number'
+        APPROVED = 'approved', 'Send to the number on the record, only if approved'
+    test_routing = models.CharField(max_length=10, choices=TestRouting.choices, default=TestRouting.REDIRECT)
+    approved_numbers = models.JSONField(default=list, blank=True)   # normalized 8801XXXXXXXXX; used only by 'approved' routing
     class Mode(models.TextChoices):
         DISABLED = 'disabled', 'Disabled'
         TEST = 'test', 'Test'

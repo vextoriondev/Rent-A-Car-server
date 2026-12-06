@@ -352,7 +352,7 @@ def notify_preview(request, org_id: int, role: Literal['driver', 'owner', 'clien
                 phone=phone if audience == 'party' else ns.admin_phone, email=email if audience == 'party' else ns.admin_email,
                 opted_out=(opt_s if channel == 'sms' else opt_e) if audience == 'party' else False)
             rows.append({'audience': audience, 'channel': channel, 'willSend': not reason, 'reason': reason})
-    return {'mode': sms_alpha.effective_mode_for_notify(cfg), 'name': name, 'rows': rows}
+    return {'mode': sms_alpha.effective_mode_for_notify(cfg), 'testRouting': cfg.test_routing, 'name': name, 'rows': rows}
 
 
 # ── combined payment ────────────────────────────────────────────────────────

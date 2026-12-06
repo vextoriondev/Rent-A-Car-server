@@ -43,7 +43,7 @@ TEMPLATES = [{'BACKEND':'django.template.backends.django.DjangoTemplates','DIRS'
 WSGI_APPLICATION = 'config.wsgi.application'
 ASGI_APPLICATION = 'config.asgi.application'
 if os.environ.get('USE_SQLITE') == '1':
-    DATABASES = {'default':{'ENGINE':'django.db.backends.sqlite3','NAME':BASE_DIR/'db.sqlite3'}}
+    DATABASES = {'default':{'ENGINE':'django.db.backends.sqlite3','NAME':os.environ.get('SQLITE_PATH') or BASE_DIR/'db.sqlite3','OPTIONS':{'timeout':20}}}   # SQLITE_PATH: a separate local database file
 elif os.environ.get('DATABASE_URL'):
     _u = urlparse(os.environ['DATABASE_URL'])
     DATABASES = {'default':{'ENGINE':'django.db.backends.postgresql','NAME':_u.path.lstrip('/'),'USER':_u.username,'PASSWORD':_u.password,'HOST':_u.hostname,'PORT':_u.port or 5432,'CONN_MAX_AGE':60,'OPTIONS':{k:v[0] for k,v in parse_qs(_u.query).items()}}}

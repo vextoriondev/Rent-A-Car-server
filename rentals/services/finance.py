@@ -10,7 +10,7 @@ from calendar import monthrange
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from django.db import transaction, IntegrityError
-from django.db.models import Sum, Q
+from django.db.models import F, Sum, Q
 from .helpers import DomainError
 from .audit import audit
 from ..models import (
@@ -149,13 +149,38 @@ def reverse_entry(org, entry, user, reason=''):
     return rev
 
 
+_METHOD_KIND = {'Cash': 'Cash', 'Bank Transfer': 'Bank', 'Mobile Banking': 'Mobile Banking'}
+
+
+def resolve_account(org, method, account=None):
+    """The cash / bank account a payment moves. An account chosen explicitly wins; otherwise the first active account of the kind
+    that matches the payment method (the rule invoice collections already used). Locks the row; call inside a transaction."""
+    qs = FinancialAccount.objects.select_for_update().filter(organization=org, is_active=True).order_by('pk')
+    if account is not None:
+        return qs.filter(pk=getattr(account, 'pk', account)).first()
+    want = _METHOD_KIND.get(method)
+    return (qs.filter(account_type=want).first() if want else None) or qs.first()
+
+
+def move_balance(account, delta):
+    """Atomic balance movement; never overwrites the stored balance with a computed value."""
+    FinancialAccount.objects.filter(pk=account.pk).update(current_balance=F('current_balance') + delta)
+
+
 def _post_account_txn(org, user, on_date, kind, category, person, amount, method, reference, description, vehicle_reg='', source='', key=None, custom_title='', account=None):
-    return AccountTransaction.objects.create(
-        organization=org, transaction_id=new_txn_id('TXN'), date=on_date, transaction_type=kind, category=category,
-        related_person=person, vehicle_reg=vehicle_reg, amount=amount, payment_method=method or 'Cash',
-        reference=reference or '', description=description or '', source=source, idempotency_key=key,
-        custom_title=custom_title, created_by=user if getattr(user, 'pk', None) else None,
-        to_account=account if kind == 'Income' else None, from_account=account if kind == 'Expense' else None)
+    """The single place an Income/Expense row is posted. It also moves the cash/bank account the money went through, so account
+    balances always include every receipt AND every payment (before this, only collections and transfers moved a balance)."""
+    with transaction.atomic():
+        acct = resolve_account(org, method or 'Cash', account) if kind in ('Income', 'Expense') else account
+        txn = AccountTransaction.objects.create(
+            organization=org, transaction_id=new_txn_id('TXN'), date=on_date, transaction_type=kind, category=category,
+            related_person=person, vehicle_reg=vehicle_reg, amount=amount, payment_method=method or 'Cash',
+            reference=reference or '', description=description or '', source=source, idempotency_key=key,
+            custom_title=custom_title, created_by=user if getattr(user, 'pk', None) else None,
+            to_account=acct if kind == 'Income' else None, from_account=acct if kind == 'Expense' else None)
+        if acct is not None and kind in ('Income', 'Expense'):
+            move_balance(acct, amount if kind == 'Income' else -amount)
+    return txn
 
 
 def _entry_dict(e):
@@ -344,7 +369,8 @@ def reverse_salary_payment(org, payment_id, user, reason=''):
             reverse_entry(org, entry, user, reason)
         for t in AccountTransaction.objects.filter(organization=org, idempotency_key__startswith=f'salpay-txn:{sp.pk}:'):
             _post_account_txn(org, user, date.today(), 'Income' if t.transaction_type == 'Expense' else 'Expense', f'Reversal: {t.category}',
-                              t.related_person, t.amount, t.payment_method, t.reference, f'Reversal of {t.transaction_id}: {reason}', source='salary_reversal')
+                              t.related_person, t.amount, t.payment_method, t.reference, f'Reversal of {t.transaction_id}: {reason}', source='salary_reversal',
+                              account=t.from_account if t.transaction_type == 'Expense' else t.to_account)
         sp.status = 'reversed'
         sp.save(update_fields=['status'])
         audit(org, user, 'driver.salary.reverse', 'salary_payment', sp.pk, reason=reason)
@@ -946,7 +972,7 @@ def reverse_issue_entry(org, entry_id, user, reason):
         rev_txn = None
         if txn:
             rev_txn = _post_account_txn(org, user, date.today(), 'Income', f'Reversal: {txn.category}', txn.related_person, txn.amount, txn.payment_method, txn.reference,
-                                        f'Reversal of {txn.transaction_id}: {reason}', txn.vehicle_reg, 'issue_reversal')
+                                        f'Reversal of {txn.transaction_id}: {reason}', txn.vehicle_reg, 'issue_reversal', account=txn.from_account)
         audit(org, user, 'driver.issue.reverse', 'party', e.party_id, reason=reason)
         fin_events.issue_reversed(org, e, user, rev_txn)
         return rev

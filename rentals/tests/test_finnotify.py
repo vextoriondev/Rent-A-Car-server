@@ -868,3 +868,92 @@ class AgreementEngineHookTests(TestCase):
             self.assertTrue(Ev.objects.filter(event_key=f'agrexp-rev:{exp.pk}').exists())
         else:
             self.fail(f'expense did not post: {exp.state}')
+
+
+class ApprovedNumberRoutingTests(Base):
+    """Test Mode, 'approved' routing: the number on the record receives the SMS, and only if it was approved."""
+    MODE = 'test'
+
+    def route(self, *numbers):
+        SmsConfig.objects.filter(organization=self.org).update(test_routing='approved', approved_numbers=list(numbers))
+
+    def test_approved_record_numbers_receive_and_counter_moves(self):
+        self.route(DRV, ADMIN_SMS)
+        self.advance()
+        self.assertEqual(sorted(self.p.sms_to()), sorted([DRV, ADMIN_SMS]))
+        self.assertNotIn(TEST_SMS, self.p.sms_to())
+        self.assertTrue(all(s['msg'].startswith('[TEST] ') for s in self.p.sms))
+        self.assertEqual(sms_alpha.get_config(self.org).requests_used, 2)
+
+    def test_unapproved_party_number_gets_nothing_and_is_not_redirected(self):
+        self.route(ADMIN_SMS)
+        self.advance()
+        self.assertEqual(self.p.sms_to(), [ADMIN_SMS])
+        row = self.party_sms()
+        self.assertEqual(row.status, 'skipped')
+        self.assertIn('not on the approved test numbers list', row.reason)
+        self.assertNotIn(DRV, row.reason)
+        self.assertEqual(sms_alpha.get_config(self.org).requests_used, 1)
+
+    def test_empty_list_sends_nothing(self):
+        self.route()
+        self.advance()
+        self.assertEqual(self.p.sms, [])
+        self.assertEqual(sms_alpha.get_config(self.org).requests_used, 0)
+
+    def test_limit_still_applies(self):
+        self.route(DRV, ADMIN_SMS)
+        SmsConfig.objects.filter(organization=self.org).update(requests_used=5)
+        self.advance()
+        self.assertEqual(len(self.p.sms), 1)
+        self.assertEqual(sms_alpha.get_config(self.org).requests_used, 6)
+        self.assertTrue(any('limit' in n.reason for n in self.rows().values() if n.channel == 'sms'))
+
+    def test_number_removed_before_sending_cancels(self):
+        self.route(DRV, ADMIN_SMS)
+        with override_settings(NOTICE_DELIVERY='off'):
+            self.advance()
+        self.route(ADMIN_SMS)
+        finnotify.process_pending()
+        self.assertEqual(self.p.sms_to(), [ADMIN_SMS])
+        self.assertEqual(self.party_sms().status, 'cancelled')
+
+    def test_routing_switched_before_sending_cancels(self):
+        self.route(DRV, ADMIN_SMS)
+        with override_settings(NOTICE_DELIVERY='off'):
+            self.advance()
+        SmsConfig.objects.filter(organization=self.org).update(test_routing='redirect')
+        finnotify.process_pending()
+        self.assertEqual(self.p.sms, [])
+
+    def test_worker_confirms_delivery_without_using_a_request(self):
+        self.route(DRV, ADMIN_SMS)
+        self.advance()
+        self.assertEqual(self.party_sms().status, 'submitted')
+        self.assertEqual(finnotify.check_pending_deliveries(), 2)
+        self.assertEqual(self.party_sms().status, 'delivered')
+        self.assertEqual(len(self.p.sms), 2)
+        self.assertEqual(sms_alpha.get_config(self.org).requests_used, 2)
+
+    def test_successful_delivery_check_clears_an_earlier_failed_lookup_note(self):
+        self.route(DRV, ADMIN_SMS)
+        self.advance()
+        row = self.party_sms()
+        N.objects.filter(pk=row.pk).update(reason='Delivery report: Could not reach Alpha SMS: offline')
+        row.refresh_from_db()
+        finnotify.check_delivery(row)
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.reason), ('delivered', ''))
+
+    def test_settings_api_normalizes_validates_and_needs_super_admin(self):
+        url = '/tasin-settings/sms'
+        r = self.api('put', url, {'test_routing': 'approved', 'approved_numbers': ['01711-000001', '+8801711000001', '']}).json()
+        self.assertEqual((r['testRouting'], r['approvedNumbers']), ('approved', [DRV]))
+        self.api('put', url, {'approved_numbers': ['12345']}, status=422)
+        self.api('put', url, {'approved_numbers': [f'017110001{i:02d}' for i in range(11)]}, status=422)
+        plain = User.objects.create_user('fin_plain_admin', password='x')
+        Membership.objects.create(organization=self.org, user=plain, role='admin', is_super_admin=False)
+        c = Client()
+        c.force_login(plain)
+        self.api('put', url, {'approved_numbers': ['01711000002']}, client=c, status=403)
+        self.assertEqual(sms_alpha.get_config(self.org).approved_numbers, [DRV])

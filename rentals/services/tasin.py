@@ -30,6 +30,37 @@ def get_or_create_company_profile(org: Organization):
     )
     return profile
 
+
+# payments that settle a liability or hand over money are NOT costs: the cost was recognised when it was incurred (rent accrual,
+# salary accrual, maintenance bill), so counting these again would count the same expense twice.
+_SETTLEMENT_CATEGORIES = {'Owner Payment', 'Driver Salary', 'Garage Bill', 'Driver Advance', 'Fuel/Gas Advance', 'Fuel/Gas Reimbursement',
+                          'Customer Collection', 'Fuel/Gas Settlement', 'Money Transfer'}
+
+
+def accrual_summary(org: Organization):
+    """Profit as the business earned it, separate from cash movement.
+    revenue  = invoiced amounts + other (non-collection) income
+    expenses = owner rent accrued + driver salary accrued + maintenance bills + operating expenses paid
+    Collections, owner/salary/garage payments, advances and transfers only move cash or settle a payable, so they are excluded."""
+    from ..models import PartyLedgerEntry as E
+    ZERO = D(0)
+    invoiced = TasinInvoice.objects.filter(organization=org).aggregate(s=Sum('total_amount'))['s'] or ZERO
+    other_income = AccountTransaction.objects.filter(organization=org, transaction_type='Income').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+
+    def accrued(account):
+        base = E.objects.filter(organization=org, account=account, entry_type='accrual').aggregate(s=Sum('delta'))['s'] or ZERO
+        back = E.objects.filter(organization=org, account=account, entry_type='reversal', reverses__entry_type='accrual').aggregate(s=Sum('delta'))['s'] or ZERO
+        return base + back
+    rent = accrued('owner_payable')
+    salary = accrued('driver_salary')
+    maintenance = MaintenanceRecord.objects.filter(organization=org).aggregate(s=Sum('total_cost'))['s'] or ZERO
+    operating = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+    revenue = invoiced + other_income
+    expenses = rent + salary + maintenance + operating
+    return {'basis': 'accrual', 'revenue': float(revenue), 'invoiced': float(invoiced), 'otherIncome': float(other_income),
+            'expenses': float(expenses), 'ownerRent': float(rent), 'driverSalary': float(salary), 'maintenance': float(maintenance),
+            'operatingExpenses': float(operating), 'netProfit': float(revenue - expenses)}
+
 def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     if not target_date:
         target_date = date.today()
@@ -215,6 +246,7 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
             'cashBalance': float(cash_balance),
             'bankBalance': float(bank_balance),
             'totalBalance': float(cash_balance + bank_balance),
+            'accrual': accrual_summary(org),
             'comparison': {
                 'revenueDiff': rev_diff,
                 'revenuePct': rev_pct,

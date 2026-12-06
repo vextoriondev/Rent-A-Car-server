@@ -132,6 +132,7 @@ def view(cfg) -> dict:
         'provider': 'Alpha SMS', 'keyConfigured': source != 'none', 'keySource': source, 'senderId': cfg.sender_id,
         'enabled': cfg.enabled, 'mode': cfg.mode, 'effectiveMode': effective_mode_for_notify(cfg),
         'testRecipient': cfg.test_recipient, 'testMode': cfg.mode == SmsConfig.Mode.TEST,
+        'testRouting': cfg.test_routing, 'approvedNumbers': list(cfg.approved_numbers or []),
         'liveAllowedByServer': live_allowed(), 'liveConfirmedAt': cfg.live_confirmed_at.isoformat() if cfg.live_confirmed_at else None,
         'livePhrase': LIVE_PHRASE,
         'maxRequests': cap, 'requestsUsed': cfg.requests_used, 'remaining': max(cap - cfg.requests_used, 0), 'balance': cfg.last_balance,

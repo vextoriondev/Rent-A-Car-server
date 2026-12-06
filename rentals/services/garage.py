@@ -129,7 +129,7 @@ def reverse_garage_payment(org, entry_id, user, reason=''):
         rev_txn = None
         if orig_txn:
             rev_txn = _post_account_txn(org, user, date.today(), 'Income', 'Reversal: Garage Bill', garage.name, orig_txn.amount, orig_txn.payment_method,
-                              orig_txn.reference, f'Reversal of {orig_txn.transaction_id}: {reason}', orig_txn.vehicle_reg, 'garage_reversal', f'gpay-txn-rev:{e.pk}')
+                              orig_txn.reference, f'Reversal of {orig_txn.transaction_id}: {reason}', orig_txn.vehicle_reg, 'garage_reversal', f'gpay-txn-rev:{e.pk}', account=orig_txn.from_account)
         audit(org, user, 'garage.payment.reverse', 'garage', garage.pk, reason=reason)
         fin_events.garage_payment_reversed(org, e, rev_txn, user)
         return rev

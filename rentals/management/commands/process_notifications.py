@@ -12,6 +12,9 @@ class Command(BaseCommand):
         parser.add_argument('--interval', type=int, default=15)
 
     def handle(self, *args, **opts):
+        if opts['loop']:
+            self.stdout.write(f'notification worker started (every {max(opts["interval"], 2)}s)')
+            self.stdout.flush()
         while True:
             if opts['loop']:
                 close_old_connections()   # long-running worker: drop connections the database may have closed
@@ -20,4 +23,8 @@ class Command(BaseCommand):
                 self.stdout.write(f'processed {n} queued notification(s)')
             if not opts['loop']:
                 break
+            checked = finnotify.check_pending_deliveries()
+            if checked:
+                self.stdout.write(f'checked {checked} delivery report(s)')
+            self.stdout.flush()
             time.sleep(max(opts['interval'], 2))

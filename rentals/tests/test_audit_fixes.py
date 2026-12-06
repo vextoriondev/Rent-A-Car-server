@@ -1,0 +1,133 @@
+"""Regression tests for the A-Z audit fixes: account balances move with EVERY payment, accrual-basis profit, vehicle agreement dates."""
+import json
+from decimal import Decimal as D
+from django.contrib.auth import get_user_model
+from django.test import TestCase, Client
+from rentals.models import FinancialAccount, Membership, Organization
+
+User = get_user_model()
+B = '/api/v1'
+
+
+class AuditFixBase(TestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Audit Org')
+        u = User.objects.create_user('auditor', password='x')
+        Membership.objects.create(organization=self.org, user=u, role='admin', is_super_admin=True)
+        self.c = Client()
+        self.c.force_login(u)
+        self.o = f'{B}/orgs/{self.org.pk}'
+
+    def post(self, path, body, ok=True):
+        r = self.c.post(f'{self.o}{path}', data=json.dumps(body, default=str), content_type='application/json')
+        if ok:
+            self.assertEqual(r.status_code, 200, r.content)
+        return r
+
+    def get(self, path):
+        r = self.c.get(f'{self.o}{path}')
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def bal(self, pk):
+        return FinancialAccount.objects.get(pk=pk).current_balance
+
+    def account(self, name, kind, opening):
+        return int(self.post('/tasin-accounts', {'name': name, 'account_type': kind, 'opening_balance': opening}).json()['id'])
+
+    def party(self, path, body):
+        return int(self.post(path, body).json()['id'])
+
+
+class AccountBalanceTests(AuditFixBase):
+    def test_every_outgoing_payment_reduces_the_account_it_was_paid_from(self):
+        cash = self.account('Cash', 'Cash', 100000)
+        bank = self.account('Bank', 'Bank', 200000)
+        owner = self.party('/tasin-owners', {'name': 'O', 'phone': '01700000001'})
+        driver = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000001', 'monthly_salary': 20000})
+        self.post('/tasin-vehicles', {'registration': 'DHAKA GA 1', 'model': 'X', 'owner_id': owner, 'monthly_rent': 40000, 'agreement_start': '2026-12-01'})
+        garage = self.party('/tasin-garages', {'name': 'G', 'mobile': '01600000001'})
+        self.post('/rent-accruals', {'period': '2026-12'})
+        self.post('/tasin-maintenance', {'vehicle_reg': 'DHAKA GA 1', 'garage_name': 'G', 'date': '2026-12-02', 'problem_description': 'x', 'labour_cost': 1000, 'parts_cost': 3000})
+
+        self.post(f'/owners/{owner}/ledger-payments', {'amount': 10000, 'date': '2026-12-03', 'payment_method': 'Cash'})
+        self.assertEqual(self.bal(cash), D('90000'))
+        self.post(f'/drivers/{driver}/advances', {'amount': 2000, 'date': '2026-12-03', 'payment_method': 'Bank Transfer'})
+        self.assertEqual(self.bal(bank), D('198000'))
+        self.post(f'/garages/{garage}/payments', {'amount': 1000, 'date': '2026-12-03', 'payment_method': 'Cash'})
+        self.assertEqual(self.bal(cash), D('89000'))
+        self.post('/tasin-expenses', {'date': '2026-12-03', 'category': 'Fuel', 'title': 'Petrol', 'amount': 500, 'payment_method': 'Bank Transfer', 'account_name': 'Bank'})
+        self.assertEqual(self.bal(bank), D('197500'))
+        self.post(f'/drivers/{driver}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-04', 'amount_paid': 15000, 'payment_method': 'Cash'})
+        self.assertEqual(self.bal(cash), D('74000'))
+
+    def test_reversal_returns_money_to_the_same_account(self):
+        cash = self.account('Cash', 'Cash', 50000)
+        bank = self.account('Bank', 'Bank', 50000)
+        driver = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000002', 'monthly_salary': 10000})
+        r = self.post(f'/drivers/{driver}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-04', 'amount_paid': 10000, 'payment_method': 'Bank Transfer'})
+        self.assertEqual(self.bal(bank), D('40000'))
+        self.post(f'/salary-payments/{r.json()["id"]}/reverse', {'reason': 'entered twice'})
+        self.assertEqual(self.bal(bank), D('50000'))
+        self.assertEqual(self.bal(cash), D('50000'))
+
+    def test_transfer_moves_money_without_income_or_expense_and_rejects_overdraw(self):
+        cash = self.account('Cash', 'Cash', 100000)
+        bank = self.account('Bank', 'Bank', 200000)
+        self.post('/tasin-accounts/transfer', {'from_account_id': cash, 'to_account_id': bank, 'amount': 30000, 'date': '2026-12-05'})
+        self.assertEqual((self.bal(cash), self.bal(bank)), (D('70000'), D('230000')))
+        self.assertEqual(self.post('/tasin-accounts/transfer', {'from_account_id': cash, 'to_account_id': bank, 'amount': 999999}, ok=False).status_code, 422)
+        self.assertEqual(self.post('/tasin-accounts/transfer', {'from_account_id': cash, 'to_account_id': cash, 'amount': 1}, ok=False).status_code, 422)
+        self.assertEqual(self.post('/tasin-accounts/transfer', {'from_account_id': cash, 'to_account_id': bank, 'amount': 0}, ok=False).status_code, 422)
+        self.assertEqual((self.bal(cash), self.bal(bank)), (D('70000'), D('230000')))
+        fin = self.get('/dashboard/kpis')['financials']
+        self.assertEqual((fin['totalRevenue'], fin['totalExpenses']), (0.0, 0.0))
+
+
+class AccrualProfitTests(AuditFixBase):
+    def test_scenario_a_from_the_brief(self):
+        """invoice 95,000; collected 70,000; owner rent 40,000 (paid 30,000); salary 20,000 (paid 15,000); fuel 5,000+3,000; maintenance 4,000 (garage paid 2,500); parking 1,000."""
+        self.account('Cash', 'Cash', 0)
+        owner = self.party('/tasin-owners', {'name': 'O', 'phone': '01700000011'})
+        driver = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000011', 'monthly_salary': 20000})
+        client = self.party('/tasin-clients', {'name': 'C', 'contact_person': 'C', 'phone': '01700000012'})
+        garage = self.party('/tasin-garages', {'name': 'G', 'mobile': '01600000011'})
+        self.post('/tasin-vehicles', {'registration': 'DHAKA GA 9', 'model': 'X', 'owner_id': owner, 'driver_id': driver, 'monthly_rent': 40000, 'agreement_start': '2026-12-01'})
+        self.post('/rent-accruals', {'period': '2026-12'})
+        inv = self.post('/tasin-invoices', {'client_id': client, 'issue_date': '2026-12-03', 'due_date': '2026-12-20',
+                                            'custom_items': [{'description': 'Rental', 'quantity': 1, 'unit_price': 95000}]}).json()
+        self.post(f'/tasin-invoices/{inv["id"]}/payments', {'date': '2026-12-04', 'amount': 70000, 'payment_method': 'Cash'})
+        self.post(f'/owners/{owner}/ledger-payments', {'amount': 30000, 'date': '2026-12-05'})
+        self.post(f'/drivers/{driver}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-05', 'amount_paid': 15000})
+        for cat, amt in (('Fuel', 5000), ('Fuel', 3000), ('Parking', 1000)):
+            self.post('/tasin-expenses', {'date': '2026-12-05', 'category': cat, 'title': 't', 'amount': amt, 'vehicle_reg': 'DHAKA GA 9'})
+        self.post('/tasin-maintenance', {'vehicle_reg': 'DHAKA GA 9', 'garage_name': 'G', 'date': '2026-12-05', 'problem_description': 'x', 'labour_cost': 1000, 'parts_cost': 3000})
+        self.post(f'/garages/{garage}/payments', {'amount': 2500, 'date': '2026-12-05'})
+        f = self.get('/dashboard/kpis')['financials']
+        ac = f['accrual']
+        self.assertEqual((ac['revenue'], ac['expenses'], ac['netProfit']), (95000.0, 73000.0, 22000.0))
+        self.assertEqual((f['customerReceivable'], f['ownerPayable'], f['garagePayable']), (25000.0, 10000.0, 1500.0))
+        self.assertEqual(f['totalBalance'], 13500.0)                      # cash movement is NOT profit
+        self.assertEqual((f['totalRevenue'], f['totalExpenses']), (70000.0, 56500.0))   # existing cash-basis figures are unchanged
+
+    def test_previous_due_and_settlements_are_not_revenue_or_cost(self):
+        client = self.party('/tasin-clients', {'name': 'C', 'contact_person': 'C', 'phone': '01700000021', 'opening_balance': 20000,
+                                               'opening_balance_type': 'receivable', 'opening_balance_date': '2026-11-30'})
+        inv = self.post('/tasin-invoices', {'client_id': client, 'issue_date': '2026-12-01', 'due_date': '2026-12-16', 'discount': 2000,
+                                            'custom_items': [{'description': 'a', 'quantity': 1, 'unit_price': 92000}]}).json()
+        self.post(f'/tasin-invoices/{inv["id"]}/payments', {'date': '2026-12-03', 'amount': 50000})
+        ac = self.get('/dashboard/kpis')['financials']['accrual']
+        self.assertEqual((ac['revenue'], ac['expenses']), (90000.0, 0.0))
+
+
+class VehicleAgreementDateTests(AuditFixBase):
+    def test_agreement_dates_are_saved_validated_and_drive_rent_accrual(self):
+        owner = self.party('/tasin-owners', {'name': 'O', 'phone': '01700000031'})
+        v = self.post('/tasin-vehicles', {'registration': 'DHAKA GA 5', 'model': 'X', 'owner_id': owner, 'monthly_rent': 30000,
+                                          'agreement_start': '2026-10-01', 'agreement_end': '2027-09-30'}).json()
+        row = [x for x in self.get('/tasin-vehicles') if x['id'] == v['id']][0]
+        self.assertEqual((row['agreementStart'], row['agreementEnd']), ('2026-10-01', '2027-09-30'))
+        bad = self.post('/tasin-vehicles', {'registration': 'DHAKA GA 6', 'model': 'X', 'owner_id': owner, 'agreement_start': '2026-10-01', 'agreement_end': '2026-09-01'}, ok=False)
+        self.assertEqual(bad.status_code, 422)
+        created = self.post('/rent-accruals', {'period': '2026-10'}).json()['created']
+        self.assertEqual(len(created), 1)                                  # October is now accruable for a backdated agreement

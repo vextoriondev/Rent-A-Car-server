@@ -132,6 +132,8 @@ class VehicleInCustom(Schema):
     chassis_no: str = ''
     engine_no: str = ''
     registration_date: Optional[Date] = None
+    agreement_start: Optional[Date] = None
+    agreement_end: Optional[Date] = None
     owner_id: Optional[int] = None
     driver_id: Optional[int] = None
     monthly_rent: Decimal = D(0)
@@ -685,6 +687,10 @@ def _org_party(org, pk, kind, label):
     return p
 
 
+def _check_agreement_dates(start, end):
+    if start and end and end < start:
+        raise fin.FinanceError('invalid_agreement_dates', 'The agreement end date cannot be before its start date', status=422)
+
 @router.post('/orgs/{org_id}/tasin-vehicles')
 def create_vehicle(request, org_id: int, payload: VehicleInCustom):
     org = _get_org(request, org_id)
@@ -699,6 +705,7 @@ def create_vehicle(request, org_id: int, payload: VehicleInCustom):
         raise fin.FinanceError('registration_required', 'Enter the registration number', status=422)
     if Vehicle.objects.filter(organization=org, registration__iexact=reg).exists():
         raise fin.FinanceError('duplicate_registration', f'A vehicle with registration {reg} already exists', status=409)
+    _check_agreement_dates(payload.agreement_start, payload.agreement_end)
     with transaction.atomic():
         v = Vehicle.objects.create(
             organization=org,
@@ -718,7 +725,8 @@ def create_vehicle(request, org_id: int, payload: VehicleInCustom):
             registration_date=payload.registration_date or date.today(),
             status=payload.status,
             monthly_rent=payload.monthly_rent,
-            agreement_start=date.today(),
+            agreement_start=payload.agreement_start or date.today(),
+            agreement_end=payload.agreement_end,
             assigned_driver=driver
         )
         if driver:
@@ -749,6 +757,12 @@ def update_vehicle(request, org_id: int, vehicle_id: int, payload: VehicleInCust
     if 'color' in sent: det.color = payload.color
     if 'status' in sent: det.status = payload.status
     if 'monthly_rent' in sent: det.monthly_rent = payload.monthly_rent
+    if 'agreement_start' in sent or 'agreement_end' in sent:
+        start = payload.agreement_start if 'agreement_start' in sent else det.agreement_start
+        end = payload.agreement_end if 'agreement_end' in sent else det.agreement_end
+        _check_agreement_dates(start, end)
+        if 'agreement_start' in sent and payload.agreement_start: det.agreement_start = payload.agreement_start
+        if 'agreement_end' in sent: det.agreement_end = payload.agreement_end
     det.save()
     if driver:
         _link_driver_vehicle(v, driver)
@@ -1545,6 +1559,9 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
             raise ApiError(409, f"Transaction with reference '{payload.reference}' already exists ({dup.transaction_id})")
     count = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').count() + 1
     with transaction.atomic():
+      # the expense is paid from a real account: the one named in the form, else the first account of the payment method's kind
+      acct = (FinancialAccount.objects.select_for_update().filter(organization=org, name=payload.account_name, is_active=True).first()
+              or fin.resolve_account(org, payload.payment_method))
       t = AccountTransaction.objects.create(
         organization=org,
         transaction_id=f'EXP-{count:03d}',
@@ -1556,8 +1573,11 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
         amount=payload.amount,
         payment_method=payload.payment_method,
         reference=payload.reference,
-        description=f'{payload.title}: {payload.note}'
+        description=f'{payload.title}: {payload.note}',
+        from_account=acct
     )
+      if acct is not None:
+          fin.move_balance(acct, -payload.amount)
       fin_events.daily_expense(org, t, payload.title, _resolve_actor(request, org))
     return {'id': str(t.pk), 'expenseId': t.transaction_id, 'amount': float(t.amount), 'success': True}
 
@@ -1852,17 +1872,16 @@ def list_transactions(request, org_id: int):
 @router.post('/orgs/{org_id}/tasin-accounts/transfer')
 def transfer_money(request, org_id: int, payload: TransferIn):
     org = _get_org(request, org_id)
-    from_acc = FinancialAccount.objects.filter(pk=payload.from_account_id, organization=org).first()
-    to_acc = FinancialAccount.objects.filter(pk=payload.to_account_id, organization=org).first()
-    if not from_acc or not to_acc: raise ApiError(404, 'Account not found')
-    if from_acc.pk == to_acc.pk: raise ApiError(422, 'Choose two different accounts for a transfer')
-    if from_acc.current_balance < payload.amount: raise ApiError(422, 'Insufficient funds')
-
+    if payload.from_account_id == payload.to_account_id: raise ApiError(422, 'Choose two different accounts for a transfer')
+    fin.money(payload.amount, field='Transfer amount')
     with transaction.atomic():
-        from_acc.current_balance -= payload.amount
-        to_acc.current_balance += payload.amount
-        from_acc.save()
-        to_acc.save()
+        # lock both rows (always in the same order) so two simultaneous transfers cannot both pass the balance check
+        locked = {x.pk: x for x in FinancialAccount.objects.select_for_update().filter(pk__in=[payload.from_account_id, payload.to_account_id], organization=org).order_by('pk')}
+        from_acc, to_acc = locked.get(payload.from_account_id), locked.get(payload.to_account_id)
+        if not from_acc or not to_acc: raise ApiError(404, 'Account not found')
+        if from_acc.current_balance < payload.amount: raise ApiError(422, 'Insufficient funds')
+        fin.move_balance(from_acc, -payload.amount)
+        fin.move_balance(to_acc, payload.amount)
 
         count = AccountTransaction.objects.filter(organization=org).count() + 1
         moved = AccountTransaction.objects.create(
@@ -2155,6 +2174,8 @@ class SmsConfigIn(Schema):
     api_key: str = ''
     sender_id: Optional[str] = None
     test_recipient: Optional[str] = None
+    test_routing: Optional[Literal['redirect', 'approved']] = None
+    approved_numbers: Optional[list[str]] = None
     enabled: Optional[bool] = None
     mode: Optional[Literal['disabled', 'test', 'live']] = None
     confirm_live: str = ''
@@ -2169,7 +2190,27 @@ def get_sms_config(request, org_id: int):
 def save_sms_config(request, org_id: int, payload: SmsConfigIn):
     org = _get_org(request, org_id)
     cfg = sms_alpha.get_config(org)
-    before = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient)}
+    before = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient),
+              'test_routing': cfg.test_routing, 'approved_count': len(cfg.approved_numbers or [])}
+    routing, approved = cfg.test_routing, list(cfg.approved_numbers or [])
+    if payload.test_routing is not None:
+        routing = payload.test_routing
+    if payload.approved_numbers is not None:
+        approved = []
+        for raw in payload.approved_numbers:
+            if not raw.strip():
+                continue
+            number = sms_alpha.normalize_number(raw)
+            if not number:
+                raise HttpError(422, f'"{raw.strip()[:20]}" is not a valid Bangladesh mobile number.')
+            if number not in approved:
+                approved.append(number)
+        if len(approved) > 10:
+            raise HttpError(422, 'You can approve at most 10 test numbers.')
+    if (routing, approved) != (cfg.test_routing, list(cfg.approved_numbers or [])):
+        if not is_super_admin(request.user, org):   # this decides which real phones can receive a test SMS
+            raise HttpError(403, 'Only a Super Admin can change who may receive test SMS.')
+        cfg.test_routing, cfg.approved_numbers = routing, approved
     if payload.test_recipient is not None:
         number = ''
         if payload.test_recipient.strip():
@@ -2209,7 +2250,8 @@ def save_sms_config(request, org_id: int, payload: SmsConfigIn):
         cfg.api_key_enc = sms_alpha.encrypt_key(payload.api_key.strip())   # stored encrypted; never returned
     cfg.updated_by = request.user
     cfg.save()
-    after = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient), 'api_key_changed': bool(payload.api_key.strip())}
+    after = {'mode': cfg.mode, 'enabled': cfg.enabled, 'sender_id': cfg.sender_id, 'test_recipient_set': bool(cfg.test_recipient), 'api_key_changed': bool(payload.api_key.strip()),
+             'test_routing': cfg.test_routing, 'approved_count': len(cfg.approved_numbers or [])}
     audit(org, request.user, 'notify.live.activate' if went_live else 'notify.sms.settings', 'sms_config', cfg.pk, before=before, after=after)
     return sms_alpha.view(cfg)
 
