@@ -79,56 +79,69 @@ GARAGES = [('Mirpur Auto Care', 'General'), ('Tejgaon Motors Workshop', 'Engine'
            ('Gulshan Electrical Garage', 'Electrical'), ('Moghbazar Engine Clinic', 'Engine'), ('Sylhet Auto Center', 'General'),
            ('Khulna Motor Works', 'General')]
 
-OWNERS = [(n + ' (QA)',) + rest for n, *rest in OWNERS]
+
+_EXIST = {}
+def mk(label, ep, keyfield, body):
+    """create, or reuse the record that an interrupted earlier run already created (names/registrations are unique keys)"""
+    if ep not in _EXIST:
+        st, lst = a.get(a.o('/' + ep))
+        _EXIST[ep] = {str(x.get(keyfield)): x for x in (lst if isinstance(lst, list) else [])}
+    hit = _EXIST[ep].get(str(body[{'name': 'name', 'registration': 'registration'}[keyfield]]))
+    if hit:
+        print(f'  = reuse {label}')
+        return hit
+    return note(label, a.post(a.o('/' + ep), body))
+
+OWNERS = [(n + ' (QA)',) + tuple(rest) for n, *rest in OWNERS]
 DRIVERS = [(n + ' (QA)', sal) for n, sal in DRIVERS]
 CLIENTS = [(n + ' (QA)', cp, typ) for n, cp, typ in CLIENTS]
 GARAGES = [(n + ' (QA)', typ) for n, typ in GARAGES]
 print('· owners / vehicles / drivers / clients / garages / accounts')
 for i, (n, ph, addr, bank, nid) in enumerate(OWNERS):
-    r = note(f'owner {i}', a.post(a.o('/tasin-owners'), {
+    r = mk(f'owner {i}', 'tasin-owners', 'name', {
         'name': n, 'phone': ph, 'alt_mobile': f'0180000{i:04d}', 'email': f'owner{i+1}@example.invalid', 'nid': nid,
         'present_address': addr, 'permanent_address': addr, 'bank_name': bank, 'account_name': n, 'account_number': f'10200{i:07d}',
-        'branch_name': 'Main Branch', 'account_type': 'Savings', 'joining_date': '2026-09-15'}))
+        'branch_name': 'Main Branch', 'account_type': 'Savings', 'joining_date': '2026-09-15'})
     REG['owners'].append({'name': n, **{k: r.get(k) for k in ('id', 'ownerId')}})
 DRIVER_IDS = []
 for i, (n, sal) in enumerate(DRIVERS):
-    r = note(f'driver {i}', a.post(a.o('/tasin-drivers'), {
+    r = mk(f'driver {i}', 'tasin-drivers', 'name', {
         'name': n, 'phone': f'0190000{i:04d}', 'alt_mobile': f'0160000{i:04d}', 'nid': f'19900123{i:05d}',
         'present_address': f'Mohakhali, Dhaka (QA {i+1})', 'dob': f'{1980 + i % 12}-0{1 + i % 9}-1{i % 9}', 'joining_date': '2026-09-20',
         'license_no': f'DL-QA-{1000+i}', 'license_type': 'Professional', 'license_expiry': ['2026-12-20', '2027-01-04', '2027-06-30', '2026-12-12'][i % 4] if i < 4 else '2028-03-31',
-        'emergency_contact': f'0171000{i:04d}', 'monthly_salary': sal, 'daily_allowance': 300}))
+        'emergency_contact': f'0171000{i:04d}', 'monthly_salary': sal, 'daily_allowance': 300})
     DRIVER_IDS.append(r.get('id'))
     REG['drivers'].append({'name': n, 'salary': sal, **{k: r.get(k) for k in ('id', 'driverId')}})
 VEH_IDS = []
 for i, (brand, model, yr, cat) in enumerate(MODELS):
     reg = f'{DISTRICTS[i]} GA {11 + i}-{2200 + i * 37}'
-    r = note(f'vehicle {i}', a.post(a.o('/tasin-vehicles'), {
+    r = mk(f'vehicle {i}', 'tasin-vehicles', 'registration', {
         'registration': reg, 'brand': brand, 'model': model, 'year': yr, 'category': cat, 'color': ['White', 'Silver', 'Black', 'Pearl'][i % 4],
         'chassis_no': f'CH{yr}QA{i:05d}', 'engine_no': f'EN{i:05d}QA', 'registration_date': f'{yr}-0{1 + i % 9}-15',
         'agreement_start': AGR_START[i], 'agreement_end': '2027-09-30' if i % 3 == 0 else None,
         'owner_id': int(REG['owners'][VEH_OWNER[i]]['id']), 'driver_id': int(DRIVER_IDS[i]) if i < 12 else None,
-        'monthly_rent': RENTS[i], 'status': VEH_STATUS[i]}))
+        'monthly_rent': RENTS[i], 'status': VEH_STATUS[i]})
     VEH_IDS.append(r.get('id'))
     REG['vehicles'].append({'registration': reg, 'rent': RENTS[i], 'owner': VEH_OWNER[i], **{k: r.get(k) for k in ('id', 'vehicleId')}})
 CLIENT_IDS = []
 for i, (n, cp, typ) in enumerate(CLIENTS):
-    r = note(f'client {i}', a.post(a.o('/tasin-clients'), {
+    r = mk(f'client {i}', 'tasin-clients', 'name', {
         'name': n, 'contact_person': cp, 'phone': f'0170100{i:04d}', 'email': f'client{i+1}@example.invalid',
         'address': f'Plot {i+3}, Road {i+1}, Gulshan, Dhaka', 'billing_address': f'Accounts Dept, Motijheel C/A, Dhaka', 'trade_license': f'TL-QA-{500+i}',
-        'client_type': typ, 'joining_date': '2026-09-25'}))
+        'client_type': typ, 'joining_date': '2026-09-25'})
     CLIENT_IDS.append(r.get('id'))
     REG['clients'].append({'name': n, **{k: r.get(k) for k in ('id', 'clientId')}})
 GARAGE_IDS = []
 for i, (n, typ) in enumerate(GARAGES):
-    r = note(f'garage {i}', a.post(a.o('/tasin-garages'), {'name': n, 'contact_person': f'Ustad {i+1}', 'mobile': f'0171200{i:04d}',
-                                                           'email': f'garage{i+1}@example.invalid', 'address': f'Workshop Lane {i+1}, Dhaka', 'garage_type': typ}))
+    r = mk(f'garage {i}', 'tasin-garages', 'name', {'name': n, 'contact_person': f'Ustad {i+1}', 'mobile': f'0171200{i:04d}',
+                                                           'email': f'garage{i+1}@example.invalid', 'address': f'Workshop Lane {i+1}, Dhaka', 'garage_type': typ})
     GARAGE_IDS.append(r.get('id'))
     REG['garages'].append({'name': n, **{k: r.get(k) for k in ('id', 'garageId')}})
 ACC = {}
 for n, t, ob, extra in [('QA Main Cash Account', 'Cash', 1500000, {}), ('QA Sonali Bank Current A/C', 'Bank', 1500000, {'bank_name': 'Sonali Bank', 'account_number': '0111002200', 'branch_name': 'Motijheel'}),
                         ('QA Dutch-Bangla Bank A/C', 'Bank', 800000, {'bank_name': 'Dutch-Bangla Bank', 'account_number': '1051234567', 'branch_name': 'Gulshan'}),
                         ('QA bKash Merchant', 'Mobile Banking', 100000, {}), ('QA Petty Cash (Garage Desk)', 'Cash', 100000, {})]:
-    r = note(f'account {n}', a.post(a.o('/tasin-accounts'), {'name': n, 'account_type': t, 'opening_balance': ob, **extra}))
+    r = mk(f'account {n}', 'tasin-accounts', 'name', {'name': n, 'account_type': t, 'opening_balance': ob, **extra})
     ACC[n] = r.get('id')
     REG['accounts'].append({'name': n, 'type': t, 'opening': ob, 'id': r.get('id')})
 def acct_for(method):

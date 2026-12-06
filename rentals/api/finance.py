@@ -127,6 +127,7 @@ class VehiclePaymentIn(Schema):
 
 
 class CustomTxnIn(Schema):
+    account_id: Optional[int] = None
     transaction_type: str
     title: str
     amount: Decimal
@@ -357,8 +358,9 @@ def daily_report(request, org_id: int, day: date):
 @router.post('/orgs/{org_id}/transactions/custom')
 def custom_txn(request, org_id: int, payload: CustomTxnIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'accounts', 'create')
-    t, replayed = fin.custom_transaction(org, user, payload.transaction_type, payload.title, payload.amount, payload.date, payload.payment_method,
-                                         payload.description, payload.related_party, payload.vehicle_reg, payload.reference, idem)
+    with fin.paid_from(payload.account_id):
+        t, replayed = fin.custom_transaction(org, user, payload.transaction_type, payload.title, payload.amount, payload.date, payload.payment_method,
+                                             payload.description, payload.related_party, payload.vehicle_reg, payload.reference, idem)
     return {'success': True, 'replayed': replayed, 'id': t.pk, 'transactionId': t.transaction_id, 'category': t.category, 'title': t.custom_title}
 
 

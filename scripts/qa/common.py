@@ -68,7 +68,7 @@ class Api:
         return r.status_code, data
 
 
-PAY_PATHS = ('/ledger-payments', '/salary-payments', '/advances', '/fuel-gas', '/payments')
+PAY_PATHS = ('/ledger-payments', '/salary-payments', '/advances', '/fuel-gas', '/payments', '/transactions/custom')
 
 
 def guard_body(api, path, body):
@@ -117,7 +117,7 @@ class HttpApi:
         return {'X-CSRFToken': t, 'Referer': self.origin + '/', 'Origin': self.origin}
 
     def req(self, method, path, body=None, expect=None, **kw):
-        r = self.s.request(method.upper(), f'{self.base}{path}', json=body if body is not None else None, headers=self._h(), timeout=120)
+        r = self.s.request(method.upper(), f'{self.base}{path}', json=(json.loads(json.dumps(body, default=str)) if body is not None else None), headers=self._h(), timeout=120)
         self.calls += 1
         try: data = r.json()
         except Exception: data = {'_raw': r.text[:200]}
