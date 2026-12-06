@@ -2041,6 +2041,10 @@ def vehicle_full_statement(request, org_id: int, vehicle_id: int):
     total_duty_income = sum(d.total_amount for d in duties.filter(status='Completed'))
     total_maintenance = sum(m.total_cost for m in maintenances)
     owner_rent = det.monthly_rent if det else D(0)
+    from django.db.models import Sum as _Sum
+    direct_expenses = AccountTransaction.objects.filter(
+        organization=org, vehicle_reg=v.registration, transaction_type='Expense'
+    ).exclude(category__in=['Maintenance']).aggregate(s=_Sum('amount'))['s'] or D(0)
 
     return {
         'vehicle': {
@@ -2059,7 +2063,8 @@ def vehicle_full_statement(request, org_id: int, vehicle_id: int):
             'totalIncome': float(total_duty_income),
             'ownerRent': float(owner_rent),
             'maintenanceCost': float(total_maintenance),
-            'netProfit': float(total_duty_income - owner_rent - total_maintenance)
+            'directExpenses': float(direct_expenses),
+            'netProfit': float(total_duty_income - owner_rent - total_maintenance - direct_expenses)
         },
         'papers': [{
             'id': p.pk,

@@ -973,6 +973,45 @@ def owner_charge(org, owner_id, user, amount, on_date, description, vehicle=None
     return entry, not created
 
 
+DRIVER_EARNING_KINDS = {'bonus': 'Bonus', 'food_allowance': 'Food allowance', 'overtime': 'Overtime', 'other_allowance': 'Other allowance'}
+
+
+def driver_earning(org, driver_id, user, kind, amount, on_date, note='', reference='', key=None):
+    """Bonus / food allowance / overtime / other allowance earned by a driver. It is salary-type pay: it raises the salary payable
+    (so the next salary payment, advance deduction and cash settlement all work on it) and is recognised as a cost when earned.
+    Idempotent by key. Reverse it with the ordinary ledger-entry reversal."""
+    if kind not in DRIVER_EARNING_KINDS:
+        raise FinanceError('invalid_earning_kind', 'Choose bonus, food allowance, overtime or other allowance')
+    amount = money(amount, field='Amount')
+    with transaction.atomic():
+        driver = lock_party(org, driver_id, 'driver')
+        label = DRIVER_EARNING_KINDS[kind]
+        entry, created = post_entry(org, driver, A.DRIVER_SALARY, T.ACCRUAL, amount, on_date, user, unique_key=f'dearn:{key}' if key else None,
+                                    period=month_key(on_date), reference=reference, description=(f'{label}: {note}' if (note or '').strip() else label)[:500],
+                                    source_type='driver_earning', source_id=kind)
+        if created:
+            audit(org, user, 'driver.earning', 'party', driver.pk, after={'kind': kind, 'amount': amount, 'date': str(on_date)})
+    return entry, not created
+
+
+def reverse_driver_earning(org, driver_id, entry_id, user, reason):
+    """Undo a bonus / allowance / overtime entry. Refused when part of it was already paid out (reverse the salary payment first)."""
+    if not (reason or '').strip():
+        raise FinanceError('reason_required', 'A reason is required')
+    with transaction.atomic():
+        driver = lock_party(org, driver_id, 'driver')
+        e = E.objects.filter(pk=entry_id, organization=org, party=driver, source_type='driver_earning').first()
+        if not e:
+            raise FinanceError('not_found', 'Earning entry not found', status=404)
+        if E.objects.filter(reverses=e).exists():
+            raise FinanceError('already_reversed', 'Already reversed', status=409)
+        if balance(driver, A.DRIVER_SALARY) - e.delta < 0:
+            raise FinanceError('already_settled', 'Part of this amount was already paid; reverse the salary payment first', status=409)
+        rev = reverse_entry(org, e, user, reason)
+        audit(org, user, 'driver.earning.reverse', 'party', driver.pk, reason=reason)
+    return rev
+
+
 def reverse_issue_entry(org, entry_id, user, reason):
     """Reverse an advance / fuel-gas issue. Refused when that would leave the account negative (it was already settled)."""
     if not (reason or '').strip():

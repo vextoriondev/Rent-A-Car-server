@@ -86,6 +86,14 @@ class SalaryPaymentIn(Schema):
     amount_paid: Optional[Decimal] = None
 
 
+class DriverEarningIn(Schema):
+    kind: str            # bonus | food_allowance | overtime | other_allowance
+    amount: Decimal
+    date: Date
+    note: str = ''
+    reference: str = ''
+
+
 class ReverseIn(Schema):
     reason: str = ''
 
@@ -234,6 +242,20 @@ def driver_salary_payment(request, org_id: int, driver_id: int, payload: SalaryP
             'advanceAdjusted': fin.S(sp.advance_adjusted), 'fuelGasSettled': fin.S(sp.fuel_gas_settled), 'netPayable': fin.S(sp.net_payable),
             'amountPaid': fin.S(sp.amount_paid), 'remainingSalaryDue': fin.S(sp.remaining_salary_due),
             'remainingAdvance': fin.S(fin.balance(sp.driver, fin.A.DRIVER_ADVANCE)), 'remainingFuelGas': fin.S(fin.balance(sp.driver, sp.fuel_gas_account))}
+
+
+@router.post('/orgs/{org_id}/drivers/{driver_id}/earnings')
+def driver_earning(request, org_id: int, driver_id: int, payload: DriverEarningIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
+    org, user = _ctx(request, org_id, 'drivers', 'create')
+    e, replayed = fin.driver_earning(org, driver_id, user, payload.kind, payload.amount, payload.date, payload.note, payload.reference, idem)
+    return {'success': True, 'replayed': replayed, 'entryId': e.pk, 'kind': payload.kind, 'salaryPayable': fin.S(fin.balance(e.party, fin.A.DRIVER_SALARY))}
+
+
+@router.post('/orgs/{org_id}/drivers/{driver_id}/earnings/{entry_id}/reverse')
+def driver_earning_reverse(request, org_id: int, driver_id: int, entry_id: int, payload: ReverseIn):
+    org, user = _ctx(request, org_id, 'drivers', 'approve')
+    rev = fin.reverse_driver_earning(org, driver_id, entry_id, user, payload.reason)
+    return {'success': True, 'reversalId': rev.pk, 'salaryPayable': fin.S(fin.balance(rev.party, fin.A.DRIVER_SALARY))}
 
 
 @router.post('/orgs/{org_id}/salary-payments/{payment_id}/reverse')

@@ -86,17 +86,30 @@ class HttpApi:
     """Same interface as Api, but every call goes over HTTPS to the deployed site (login, CSRF cookie, session) like the web app does."""
     def __init__(self, base, username, password, org_id=None):
         import requests
+        try:
+            import truststore; truststore.inject_into_ssl()      # use the operating system's certificate store (verification stays ON)
+        except ImportError:
+            pass
         self.s = requests.Session()
         self.base = base
         self.origin = '/'.join(base.split('/')[:3])
         self.calls = 0
         self.fails = []
-        self.s.get(f'{base}/csrf', timeout=60)
-        r = self.s.post(f'{base}/auth/login', json={'username': username, 'password': password}, headers=self._h(), timeout=60)
-        if r.status_code != 200:
-            raise SystemExit(f'login failed: {r.status_code}')
+        session_file = os.environ.get('QA_SESSION')
+        if session_file:                      # the user logged in by hand in a real browser; reuse that session (no password is ever handled)
+            import json as _json
+            for ck in _json.load(open(session_file, encoding='utf8'))['cookies']:
+                self.s.cookies.set(ck['name'], ck['value'], domain=ck['domain'].lstrip('.'), path=ck.get('path', '/'))
+            self.s.get(f'{base}/csrf', timeout=60)
+        else:
+            self.s.get(f'{base}/csrf', timeout=60)
+            r = self.s.post(f'{base}/auth/login', json={'username': username, 'password': password}, headers=self._h(), timeout=60)
+            if r.status_code != 200:
+                raise SystemExit(f'login failed: {r.status_code}')
         me = self.s.get(f'{base}/me', timeout=60).json()
-        self.org = org_id or me.get('orgId') or me.get('organizationId') or (me.get('organization') or {}).get('id')
+        self.me = me
+        # the web app itself works in the FIRST organization listed by /me (lib/api.ts currentOrgId); do exactly the same
+        self.org = org_id or int(os.environ.get('QA_ORG') or 0) or (me.get('organizations') or [{}])[0].get('id')
         print('logged in as', username, '| org', self.org)
 
     def _h(self):
@@ -129,5 +142,5 @@ class HttpApi:
 
 def make_api():
     if HTTP_BASE:
-        return HttpApi(HTTP_BASE, os.environ['QA_USER'], os.environ['QA_PASSWORD'])
+        return HttpApi(HTTP_BASE, os.environ.get('QA_USER', ''), os.environ.get('QA_PASSWORD', ''))
     return Api()

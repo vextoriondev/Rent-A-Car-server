@@ -143,3 +143,34 @@ class VehicleAgreementDateTests(AuditFixBase):
         self.assertEqual(bad.status_code, 422)
         created = self.post('/rent-accruals', {'period': '2026-10'}).json()['created']
         self.assertEqual(len(created), 1)                                  # October is now accruable for a backdated agreement
+
+
+class DriverEarningsTests(AuditFixBase):
+    def test_bonus_food_overtime_raise_salary_payable_and_flow_through_payment(self):
+        """salary 25,000 + bonus 2,000 + food 1,000 + overtime 2,000 = 30,000; advance 5,000 recovered; pay 20,000 -> remaining 5,000."""
+        cash = self.account('QA Cash', 'Cash', 100000)
+        d = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000051', 'monthly_salary': 25000})
+        self.post(f'/drivers/{d}/advances', {'amount': 5000, 'date': '2026-12-01', 'account_id': cash})
+        self.assertEqual(self.bal(cash), D('95000'))
+        for kind, amt in (('bonus', 2000), ('food_allowance', 1000), ('overtime', 2000)):
+            self.post(f'/drivers/{d}/earnings', {'kind': kind, 'amount': amt, 'date': '2026-12-03', 'note': 'QA'})
+        bad = self.post(f'/drivers/{d}/earnings', {'kind': 'lottery', 'amount': 10, 'date': '2026-12-03'}, ok=False)
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual(self.post(f'/drivers/{d}/earnings', {'kind': 'bonus', 'amount': -5, 'date': '2026-12-03'}, ok=False).status_code, 422)
+        r = self.post(f'/drivers/{d}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-05', 'advance_adjustment': 5000,
+                                                         'amount_paid': 20000, 'account_id': cash}).json()
+        self.assertEqual((r['netPayable'], r['amountPaid'], r['remainingSalaryDue'], r['remainingAdvance']), ('25000.00', '20000.00', '5000.00', '0.00'))
+        self.assertEqual(self.bal(cash), D('75000'))                 # advance 5,000 + salary 20,000 = 25,000 out, advance NOT counted twice
+        ac = self.get('/dashboard/kpis')['financials']['accrual']
+        self.assertEqual(ac['driverSalary'], 30000.0)                # salary 25,000 + earnings 5,000 recognised; the advance is not a cost
+
+    def test_earning_is_idempotent_and_reversible(self):
+        d = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000052', 'monthly_salary': 10000})
+        h = {'HTTP_IDEMPOTENCY_KEY': 'e1'}
+        body = json.dumps({'kind': 'bonus', 'amount': 500, 'date': '2026-12-03'})
+        r1 = self.c.post(f'{self.o}/drivers/{d}/earnings', data=body, content_type='application/json', **h).json()
+        r2 = self.c.post(f'{self.o}/drivers/{d}/earnings', data=body, content_type='application/json', **h).json()
+        self.assertEqual((r1['replayed'], r2['replayed'], r1['entryId'], r2['entryId'] == r1['entryId']), (False, True, r1['entryId'], True))
+        rev = self.post(f'/drivers/{d}/earnings/{r1["entryId"]}/reverse', {'reason': 'entered by mistake'})
+        self.assertEqual(rev.status_code, 200)
+        self.assertEqual(self.get(f'/drivers/{d}/finance')['remainingSalaryDue'], '0.00')

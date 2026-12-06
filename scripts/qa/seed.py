@@ -6,6 +6,7 @@ Everything is fictional. Every amount that is posted is also tallied in EXPECT s
 with independently computed ones. SMS is impossible here: the demo database has no Alpha key, and NOTICE_DELIVERY=off.
 """
 import json
+import os
 import sys
 from datetime import date, timedelta
 from decimal import Decimal as D
@@ -230,6 +231,23 @@ for month in ('2026-10', '2026-11'):
         REG['salary_payments'].append({'driver': di, 'month': month, 'resp': str(r)[:160]})
         sal_n += 1
 
+
+print('· driver bonus / food allowance / overtime, then December salary with advance recovery and fuel/gas settlement')
+EARN = [('bonus', 2000), ('food_allowance', 1000), ('overtime', 1500)]
+for di in range(10):
+    for ei, (kind, amt) in enumerate(EARN):
+        r = note(f'earning {di} {kind}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/earnings'), {'kind': kind, 'amount': amt + di * 100, 'date': f'2026-12-0{2 + ei}', 'note': 'QA December', 'reference': f'EARN-QA-{di+1}-{ei+1}'}))
+        REG.setdefault('earnings', []).append({'driver': di, 'kind': kind, 'amount': amt + di * 100, 'resp': str(r)[:100]})
+for di in range(10):
+    fin = a.get(a.o(f'/drivers/{DRIVER_IDS[di]}/finance'))[1]
+    adv = min(D(str(fin.get('remainingAdvanceDue', '0'))), D('2000'))
+    fg = min(D(str(fin.get('remainingFuelGas', '0'))), D('1500'))
+    body = {'salary_month': '2026-12', 'payment_date': '2026-12-06', 'payment_method': 'Cash', 'account_id': acct_for('Cash'), 'reference': f'SAL-QA-2026-12-{di+1}',
+            'advance_adjustment': adv, 'fuel_gas_settlement': fg, 'fuel_gas_mode': ('salary_deduction' if di % 2 == 0 else 'cash') if fg > 0 else 'none', 'fuel_gas_direction': 'driver_owes',
+            'amount_paid': None if di % 3 else DRIVERS[di][1] - 4000}
+    r = note(f'salary 2026-12 {di}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/salary-payments'), body))
+    REG['salary_payments'].append({'driver': di, 'month': '2026-12', 'advance_adj': str(adv), 'fuel_settled': str(fg), 'resp': str(r)[:200]})
+
 print('· expenses')
 CATS = ['Fuel', 'Driver Allowance', 'Parking', 'Toll', 'Vehicle Repair', 'Maintenance', 'Office Rent', 'Staff Salary', 'Utilities', 'Transport', 'Other', 'Additional Income']
 for k in range(30):
@@ -300,11 +318,12 @@ for k in range(15):
     note(f'attendance {k}', a.post(a.o('/driver-attendance'), {'driver_id': int(DRIVER_IDS[k % 12]), 'date': today - timedelta(days=k // 3), 'status': ['Present', 'Present', 'On Duty', 'Absent', 'Leave'][k % 5], 'notes': 'QA attendance'}))
     REG['attendance'].append({'seq': k})
 
-print('· users with different roles')
-for k, (un, role) in enumerate([('qa_admin2', 'admin'), ('qa_accountant', 'accountant'), ('qa_accountant2', 'accountant'), ('qa_ops', 'operations_manager'), ('qa_ops2', 'operations_manager'),
-                                ('qa_staff', 'staff'), ('qa_staff2', 'staff'), ('qa_staff3', 'staff'), ('qa_viewer', 'staff')]):
-    r = note(f'user {un}', a.post(a.o('/tasin-settings/users'), {'username': un, 'password': __import__('os').environ['QA_PASSWORD'], 'email': f'{un}@example.invalid', 'role': role, 'name': un.replace('_', ' ').title(), 'phone': f'0170300{k:04d}'}))
-    REG['users'].append({'username': un, 'role': role})
+if os.environ.get('QA_PASSWORD'):
+    print('· users with different roles')
+    for k, (un, role) in enumerate([('qa_admin2', 'admin'), ('qa_accountant', 'accountant'), ('qa_accountant2', 'accountant'), ('qa_ops', 'operations_manager'), ('qa_ops2', 'operations_manager'),
+                                    ('qa_staff', 'staff'), ('qa_staff2', 'staff'), ('qa_staff3', 'staff'), ('qa_viewer', 'staff')]):
+        r = note(f'user {un}', a.post(a.o('/tasin-settings/users'), {'username': un, 'password': os.environ['QA_PASSWORD'], 'email': f'{un}@example.invalid', 'role': role, 'name': un.replace('_', ' ').title(), 'phone': f'0170300{k:04d}'}))
+        REG['users'].append({'username': un, 'role': role})
 REG['users'].insert(0, {'username': 'qa_admin', 'role': 'super_admin'})
 
 
