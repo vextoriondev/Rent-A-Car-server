@@ -5,6 +5,8 @@ vehicle payments, daily report. Every money-changing function is atomic, locks t
 Sign convention (see PartyLedgerEntry.Account): the balance of an account is the sum of `delta`;
 positive always means the outstanding amount the account name describes.
 """
+import contextlib
+import contextvars
 import uuid
 from calendar import monthrange
 from datetime import date
@@ -149,6 +151,19 @@ def reverse_entry(org, entry, user, reason=''):
     return rev
 
 
+_PAID_FROM = contextvars.ContextVar('paid_from_account', default=None)
+
+
+@contextlib.contextmanager
+def paid_from(account_id):
+    """Everything posted inside this block moves the chosen cash/bank account (None = the account of the payment method's kind)."""
+    token = _PAID_FROM.set(account_id)
+    try:
+        yield
+    finally:
+        _PAID_FROM.reset(token)
+
+
 _METHOD_KIND = {'Cash': 'Cash', 'Bank Transfer': 'Bank', 'Mobile Banking': 'Mobile Banking'}
 
 
@@ -156,8 +171,12 @@ def resolve_account(org, method, account=None):
     """The cash / bank account a payment moves. An account chosen explicitly wins; otherwise the first active account of the kind
     that matches the payment method (the rule invoice collections already used). Locks the row; call inside a transaction."""
     qs = FinancialAccount.objects.select_for_update().filter(organization=org, is_active=True).order_by('pk')
+    account = account if account is not None else _PAID_FROM.get()
     if account is not None:
-        return qs.filter(pk=getattr(account, 'pk', account)).first()
+        chosen = qs.filter(pk=getattr(account, 'pk', account)).first()
+        if chosen is None:
+            raise FinanceError('account_not_found', 'The chosen cash/bank account was not found or is inactive', status=422)
+        return chosen
     want = _METHOD_KIND.get(method)
     return (qs.filter(account_type=want).first() if want else None) or qs.first()
 

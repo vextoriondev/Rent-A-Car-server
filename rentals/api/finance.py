@@ -53,6 +53,7 @@ class OpeningIn(Schema):
 
 
 class AdvanceIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     amount: Decimal
     date: Date
     payment_method: str = 'Cash'
@@ -61,6 +62,7 @@ class AdvanceIn(Schema):
 
 
 class FuelGasIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     amount: Decimal
     date: Date
     vehicle_id: Optional[int] = None
@@ -71,6 +73,7 @@ class FuelGasIn(Schema):
 
 
 class SalaryPaymentIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     salary_month: str
     payment_date: Date
     payment_method: str = 'Cash'
@@ -94,6 +97,7 @@ class RentAccrualIn(Schema):
 
 
 class PartyPaymentIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     amount: Decimal
     date: Date
     payment_method: str = 'Cash'
@@ -102,6 +106,7 @@ class PartyPaymentIn(Schema):
 
 
 class VehiclePaymentIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     direction: str
     amount: Decimal
     date: Date
@@ -201,7 +206,8 @@ def driver_finance(request, org_id: int, driver_id: int, date_from: Optional[dat
 @router.post('/orgs/{org_id}/drivers/{driver_id}/advances')
 def driver_advance(request, org_id: int, driver_id: int, payload: AdvanceIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'drivers', 'create')
-    e = fin.issue_advance(org, _party(org, driver_id, 'driver'), user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.description, idem)
+    with fin.paid_from(payload.account_id):
+        e = fin.issue_advance(org, _party(org, driver_id, 'driver'), user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.description, idem)
     return {'success': True, 'entryId': e.pk, 'remainingAdvance': fin.S(fin.balance(e.party, fin.A.DRIVER_ADVANCE))}
 
 
@@ -211,17 +217,19 @@ def driver_fuel_gas(request, org_id: int, driver_id: int, payload: FuelGasIn, id
     vehicle = Vehicle.objects.filter(pk=payload.vehicle_id, organization=org).first() if payload.vehicle_id else None
     if payload.vehicle_id and not vehicle:
         raise fin.FinanceError('not_found', 'Record not found', status=404)
-    e = fin.issue_fuel_gas(org, _party(org, driver_id, 'driver'), user, payload.amount, payload.date, vehicle, payload.reference, payload.description,
-                           payload.direction, payload.payment_method, idem)
+    with fin.paid_from(payload.account_id):
+        e = fin.issue_fuel_gas(org, _party(org, driver_id, 'driver'), user, payload.amount, payload.date, vehicle, payload.reference, payload.description,
+                               payload.direction, payload.payment_method, idem)
     return {'success': True, 'entryId': e.pk, 'account': e.account}
 
 
 @router.post('/orgs/{org_id}/drivers/{driver_id}/salary-payments')
 def driver_salary_payment(request, org_id: int, driver_id: int, payload: SalaryPaymentIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'drivers', 'create')
-    sp, replayed = fin.pay_salary(org, driver_id, user, payload.salary_month, payload.payment_date, payload.payment_method, payload.reference, payload.notes,
-                                  payload.advance_adjustment, payload.fuel_gas_settlement, payload.fuel_gas_mode, payload.fuel_gas_direction,
-                                  payload.amount_paid, idem)
+    with fin.paid_from(payload.account_id):
+        sp, replayed = fin.pay_salary(org, driver_id, user, payload.salary_month, payload.payment_date, payload.payment_method, payload.reference, payload.notes,
+                                      payload.advance_adjustment, payload.fuel_gas_settlement, payload.fuel_gas_mode, payload.fuel_gas_direction,
+                                      payload.amount_paid, idem)
     return {'success': True, 'replayed': replayed, 'id': sp.pk, 'salaryMonth': sp.salary_month, 'monthlySalary': fin.S(sp.monthly_salary),
             'advanceAdjusted': fin.S(sp.advance_adjusted), 'fuelGasSettled': fin.S(sp.fuel_gas_settled), 'netPayable': fin.S(sp.net_payable),
             'amountPaid': fin.S(sp.amount_paid), 'remainingSalaryDue': fin.S(sp.remaining_salary_due),
@@ -265,7 +273,8 @@ def rent_reverse(request, org_id: int, accrual_id: int, payload: ReverseIn):
 @router.post('/orgs/{org_id}/owners/{owner_id}/ledger-payments')
 def owner_ledger_payment(request, org_id: int, owner_id: int, payload: PartyPaymentIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'owners', 'create')
-    e, bal, replayed = fin.party_payment(org, owner_id, 'owner', user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, idem)
+    with fin.paid_from(payload.account_id):
+        e, bal, replayed = fin.party_payment(org, owner_id, 'owner', user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, idem)
     return {'success': True, 'replayed': replayed, 'remainingPayable': fin.S(bal)}
 
 
@@ -280,7 +289,8 @@ def client_finance(request, org_id: int, client_id: int, date_from: Optional[dat
 @router.post('/orgs/{org_id}/clients/{client_id}/ledger-payments')
 def client_ledger_payment(request, org_id: int, client_id: int, payload: PartyPaymentIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'clients', 'create')
-    e, bal, replayed = fin.party_payment(org, client_id, 'customer', user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, idem)
+    with fin.paid_from(payload.account_id):
+        e, bal, replayed = fin.party_payment(org, client_id, 'customer', user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, idem)
     return {'success': True, 'replayed': replayed, 'remainingReceivable': fin.S(bal)}
 
 
@@ -292,8 +302,9 @@ def vehicle_payment(request, org_id: int, vehicle_id: int, payload: VehiclePayme
     vehicle = Vehicle.objects.filter(pk=vehicle_id, organization=org).first()
     if not vehicle:
         raise fin.FinanceError('not_found', 'Record not found', status=404)
-    txn, replayed = fin.vehicle_payment(org, user, payload.direction, vehicle, payload.amount, payload.date, payload.counterparty, payload.payment_method,
-                                        payload.reference, payload.description, payload.invoice_id, payload.party_id, idem)
+    with fin.paid_from(payload.account_id):
+        txn, replayed = fin.vehicle_payment(org, user, payload.direction, vehicle, payload.amount, payload.date, payload.counterparty, payload.payment_method,
+                                            payload.reference, payload.description, payload.invoice_id, payload.party_id, idem)
     return {'success': True, 'replayed': replayed, 'id': txn.pk, 'transactionId': txn.transaction_id, 'type': txn.transaction_type, 'amount': fin.S(txn.amount)}
 
 
@@ -586,6 +597,7 @@ def vehicle_billing(request, org_id: int, vehicle_id: int, month: Optional[str] 
 # ─── garage payables ───────────────────────────────────────────────────────
 
 class GaragePaymentIn(Schema):
+    account_id: Optional[int] = None   # the cash / bank account the money moved through
     amount: Decimal
     date: Date
     payment_method: str = 'Cash'
@@ -612,7 +624,8 @@ def garage_payment(request, org_id: int, garage_id: int, payload: GaragePaymentI
     vehicle = Vehicle.objects.filter(pk=payload.vehicle_id, organization=org).first() if payload.vehicle_id else None
     if payload.vehicle_id and not vehicle:
         raise fin.FinanceError('not_found', 'Vehicle not found', status=404)
-    e, outstanding, replayed = gsvc.pay_garage(org, garage_id, user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, vehicle, idem)
+    with fin.paid_from(payload.account_id):
+        e, outstanding, replayed = gsvc.pay_garage(org, garage_id, user, payload.amount, payload.date, payload.payment_method, payload.reference, payload.note, vehicle, idem)
     return {'success': True, 'replayed': replayed, 'entryId': e.pk, 'outstanding': fin.S(outstanding)}
 
 

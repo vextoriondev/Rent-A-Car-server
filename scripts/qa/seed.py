@@ -12,11 +12,11 @@ from decimal import Decimal as D
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import Api, ROOT  # noqa: E402
+from common import make_api, ROOT  # noqa: E402
 
 OUT = ROOT.parent / 'qa_audit'
 OUT.mkdir(exist_ok=True)
-a = Api()
+a = make_api()
 REG = {k: [] for k in ['owners', 'vehicles', 'drivers', 'clients', 'garages', 'accounts', 'duties', 'invoices', 'rent_accruals',
                        'owner_payments', 'salary_payments', 'advances', 'fuel_gas', 'collections', 'expenses', 'maintenance',
                        'garage_payments', 'agreements', 'documents', 'transfers', 'alerts', 'reminders', 'users', 'followups',
@@ -78,6 +78,10 @@ GARAGES = [('Mirpur Auto Care', 'General'), ('Tejgaon Motors Workshop', 'Engine'
            ('Gulshan Electrical Garage', 'Electrical'), ('Moghbazar Engine Clinic', 'Engine'), ('Sylhet Auto Center', 'General'),
            ('Khulna Motor Works', 'General')]
 
+OWNERS = [(n + ' (QA)',) + rest for n, *rest in OWNERS]
+DRIVERS = [(n + ' (QA)', sal) for n, sal in DRIVERS]
+CLIENTS = [(n + ' (QA)', cp, typ) for n, cp, typ in CLIENTS]
+GARAGES = [(n + ' (QA)', typ) for n, typ in GARAGES]
 print('· owners / vehicles / drivers / clients / garages / accounts')
 for i, (n, ph, addr, bank, nid) in enumerate(OWNERS):
     r = note(f'owner {i}', a.post(a.o('/tasin-owners'), {
@@ -120,12 +124,14 @@ for i, (n, typ) in enumerate(GARAGES):
     GARAGE_IDS.append(r.get('id'))
     REG['garages'].append({'name': n, **{k: r.get(k) for k in ('id', 'garageId')}})
 ACC = {}
-for n, t, ob, extra in [('Main Cash Account', 'Cash', 1500000, {}), ('Sonali Bank Current A/C', 'Bank', 1500000, {'bank_name': 'Sonali Bank', 'account_number': '0111002200', 'branch_name': 'Motijheel'}),
-                        ('Dutch-Bangla Bank A/C', 'Bank', 800000, {'bank_name': 'Dutch-Bangla Bank', 'account_number': '1051234567', 'branch_name': 'Gulshan'}),
-                        ('bKash Merchant', 'Mobile Banking', 100000, {}), ('Petty Cash (Garage Desk)', 'Cash', 100000, {})]:
+for n, t, ob, extra in [('QA Main Cash Account', 'Cash', 1500000, {}), ('QA Sonali Bank Current A/C', 'Bank', 1500000, {'bank_name': 'Sonali Bank', 'account_number': '0111002200', 'branch_name': 'Motijheel'}),
+                        ('QA Dutch-Bangla Bank A/C', 'Bank', 800000, {'bank_name': 'Dutch-Bangla Bank', 'account_number': '1051234567', 'branch_name': 'Gulshan'}),
+                        ('QA bKash Merchant', 'Mobile Banking', 100000, {}), ('QA Petty Cash (Garage Desk)', 'Cash', 100000, {})]:
     r = note(f'account {n}', a.post(a.o('/tasin-accounts'), {'name': n, 'account_type': t, 'opening_balance': ob, **extra}))
     ACC[n] = r.get('id')
     REG['accounts'].append({'name': n, 'type': t, 'opening': ob, 'id': r.get('id')})
+def acct_for(method):
+    return int(ACC['QA Main Cash Account'] if method == 'Cash' else ACC['QA Sonali Bank Current A/C'] if method == 'Bank Transfer' else ACC['QA bKash Merchant'])
 print(f'  owners={len(REG["owners"])} vehicles={len(VEH_IDS)} drivers={len(DRIVER_IDS)} clients={len(CLIENT_IDS)} garages={len(GARAGE_IDS)}')
 
 
@@ -191,7 +197,7 @@ for k, inv in enumerate(REG['invoices']):
         if when > today: when = today
         meth = ['Cash', 'Bank Transfer', 'Mobile Banking'][k % 3]
         r = note(f'collection {k}.{pi}', a.post(a.o(f'/tasin-invoices/{inv["id"]}/payments'), {'date': when, 'amount': amt, 'payment_method': meth,
-                                                                                               'account_id': int(ACC['Main Cash Account'] if meth == 'Cash' else ACC['Sonali Bank Current A/C'] if meth == 'Bank Transfer' else ACC['bKash Merchant']),
+                                                                                               'account_id': int(ACC['QA Main Cash Account'] if meth == 'Cash' else ACC['QA Sonali Bank Current A/C'] if meth == 'Bank Transfer' else ACC['QA bKash Merchant']),
                                                                                                'reference': f'COL-QA-{k+1}-{pi+1}', 'notes': 'QA collection'}))
         REG['collections'].append({'invoice': inv['number'], 'amount': str(amt), 'date': str(when), 'method': meth, 'response': str(r)[:120]})
 
@@ -200,26 +206,26 @@ for k in range(20):
     oi = [0, 1, 2, 3, 4, 5, 6, 8, 9][k % 9]            # owner 7's only vehicle is inactive: nothing accrued, nothing to pay
     amt = [10000, 15000, 20000, 25000, 30000][k % 5]
     when = d('2026-10-20') + timedelta(days=k * 2)
-    r = note(f'owner payment {k}', a.post(a.o(f'/owners/{REG["owners"][oi]["id"]}/ledger-payments'), {'amount': amt, 'date': min(when, today), 'payment_method': ['Cash', 'Bank Transfer', 'Mobile Banking'][k % 3], 'reference': f'OWN-QA-{k+1}'}))
+    r = note(f'owner payment {k}', a.post(a.o(f'/owners/{REG["owners"][oi]["id"]}/ledger-payments'), {'amount': amt, 'date': min(when, today), 'payment_method': ['Cash', 'Bank Transfer', 'Mobile Banking'][k % 3], 'account_id': acct_for(['Cash', 'Bank Transfer', 'Mobile Banking'][k % 3]), 'reference': f'OWN-QA-{k+1}'}))
     REG['owner_payments'].append({'owner': oi, 'amount': amt, 'date': str(min(when, today)), 'resp': str(r)[:100]})
 for k in range(15):
     di = k % 15
     amt = [2000, 3000, 5000][k % 3]
-    r = note(f'advance {k}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/advances'), {'amount': amt, 'date': d('2026-10-10') + timedelta(days=k * 4), 'payment_method': 'Cash', 'reference': f'ADV-QA-{k+1}', 'description': 'Cash advance'}))
+    r = note(f'advance {k}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/advances'), {'amount': amt, 'date': d('2026-10-10') + timedelta(days=k * 4), 'payment_method': 'Cash', 'account_id': acct_for('Cash'), 'reference': f'ADV-QA-{k+1}', 'description': 'Cash advance'}))
     REG['advances'].append({'driver': di, 'amount': amt, 'resp': str(r)[:100]})
 for k in range(20):
     di = k % 12
     direction = 'driver_owes' if k % 2 == 0 else 'company_owes'
     amt = [1500, 2500, 3000, 4000][k % 4]
     r = note(f'fuel/gas {k}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/fuel-gas'), {'amount': amt, 'date': d('2026-10-12') + timedelta(days=k * 3), 'vehicle_id': int(VEH_IDS[di]), 'direction': direction,
-                                                                                  'payment_method': 'Cash', 'reference': f'FG-QA-{k+1}', 'description': ('Petrol' if k % 2 == 0 else 'Gas (CNG)') + ' purchase'}))
+                                                                                  'payment_method': 'Cash', 'account_id': acct_for('Cash'), 'reference': f'FG-QA-{k+1}', 'description': ('Petrol' if k % 2 == 0 else 'Gas (CNG)') + ' purchase'}))
     REG['fuel_gas'].append({'driver': di, 'direction': direction, 'amount': amt, 'resp': str(r)[:100]})
 sal_n = 0
 for month in ('2026-10', '2026-11'):
     for di in range(10):
         adj = 0
         r = note(f'salary {month} {di}', a.post(a.o(f'/drivers/{DRIVER_IDS[di]}/salary-payments'), {
-            'salary_month': month, 'payment_date': f'{month}-28' if month == '2026-10' else '2026-12-01', 'payment_method': 'Cash',
+            'salary_month': month, 'payment_date': f'{month}-28' if month == '2026-10' else '2026-12-01', 'payment_method': 'Cash', 'account_id': acct_for('Cash'),
             'reference': f'SAL-QA-{month}-{di+1}', 'amount_paid': None if di % 3 else DRIVERS[di][1] - 3000}))
         REG['salary_payments'].append({'driver': di, 'month': month, 'resp': str(r)[:160]})
         sal_n += 1
@@ -231,7 +237,7 @@ for k in range(30):
     amt = [1200, 800, 300, 450, 2500, 1800, 25000, 18000, 4200, 900, 600][k % 11]
     vi = (k % 12) if cat in ('Fuel', 'Driver Allowance', 'Parking', 'Toll', 'Vehicle Repair') else None
     r = note(f'expense {k}', a.post(a.o('/tasin-expenses'), {'date': min(d('2026-10-06') + timedelta(days=k * 2), today), 'category': cat, 'title': f'{cat} - QA entry {k+1}', 'amount': amt,
-                                                              'payment_method': 'Cash' if k % 3 else 'Bank Transfer', 'account_name': 'Main Cash Account' if k % 3 else 'Sonali Bank Current A/C',
+                                                              'payment_method': 'Cash' if k % 3 else 'Bank Transfer', 'account_name': 'QA Main Cash Account' if k % 3 else 'QA Sonali Bank Current A/C',
                                                               'paid_to': f'Vendor {k+1}', 'reference': f'EXP-QA-{k+1}', 'note': 'QA expense', 'vehicle_reg': V(vi)['registration'] if vi is not None else ''}))
     REG['expenses'].append({'seq': k, 'category': cat, 'amount': amt, 'vehicle': vi, 'id': r.get('id')})
 
@@ -247,11 +253,11 @@ for k in range(20):
     REG['maintenance'].append({'seq': k, 'id': r.get('id'), 'garage': gi, 'vehicle': vi, 'total': r.get('totalCost')})
 for k in range(15):
     gi = k % 10
-    r = note(f'garage payment {k}', a.post(a.o(f'/garages/{GARAGE_IDS[gi]}/payments'), {'amount': [500, 800, 1000, 1500][k % 4], 'date': min(d('2026-11-01') + timedelta(days=k * 2), today), 'payment_method': 'Cash', 'reference': f'GAR-QA-{k+1}'}))
+    r = note(f'garage payment {k}', a.post(a.o(f'/garages/{GARAGE_IDS[gi]}/payments'), {'amount': [500, 800, 1000, 1500][k % 4], 'date': min(d('2026-11-01') + timedelta(days=k * 2), today), 'payment_method': 'Cash', 'account_id': acct_for('Cash'), 'reference': f'GAR-QA-{k+1}'}))
     REG['garage_payments'].append({'garage': gi, 'resp': str(r)[:110]})
 
 print('· transfers')
-pairs = [('Main Cash Account', 'Sonali Bank Current A/C'), ('Sonali Bank Current A/C', 'Main Cash Account'), ('Sonali Bank Current A/C', 'Dutch-Bangla Bank A/C')]
+pairs = [('QA Main Cash Account', 'QA Sonali Bank Current A/C'), ('QA Sonali Bank Current A/C', 'QA Main Cash Account'), ('QA Sonali Bank Current A/C', 'QA Dutch-Bangla Bank A/C')]
 for k in range(10):
     f, t = pairs[k % 3]
     r = note(f'transfer {k}', a.post(a.o('/tasin-accounts/transfer'), {'from_account_id': int(ACC[f]), 'to_account_id': int(ACC[t]), 'amount': 5000 + k * 1000, 'reference': f'TRF-QA-{k+1}', 'description': f'{f} to {t}', 'date': min(d('2026-11-02') + timedelta(days=k * 4), today)}))

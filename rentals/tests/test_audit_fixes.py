@@ -61,6 +61,18 @@ class AccountBalanceTests(AuditFixBase):
         self.post(f'/drivers/{driver}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-04', 'amount_paid': 15000, 'payment_method': 'Cash'})
         self.assertEqual(self.bal(cash), D('74000'))
 
+    def test_a_payment_can_name_the_account_and_never_touches_the_others(self):
+        real = self.account('Real Cash', 'Cash', 100000)      # lowest pk: what a method-only payment would pick
+        qa = self.account('QA Cash', 'Cash', 50000)
+        owner = self.party('/tasin-owners', {'name': 'O', 'phone': '01700000041'})
+        self.post('/tasin-vehicles', {'registration': 'DHAKA GA 7', 'model': 'X', 'owner_id': owner, 'monthly_rent': 40000, 'agreement_start': '2026-12-01'})
+        self.post('/rent-accruals', {'period': '2026-12'})
+        self.post(f'/owners/{owner}/ledger-payments', {'amount': 5000, 'date': '2026-12-03', 'payment_method': 'Cash', 'account_id': qa})
+        self.assertEqual((self.bal(real), self.bal(qa)), (D('100000'), D('45000')))
+        bad = self.post(f'/owners/{owner}/ledger-payments', {'amount': 1000, 'date': '2026-12-03', 'account_id': 99999}, ok=False)
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual((self.bal(real), self.bal(qa)), (D('100000'), D('45000')))
+
     def test_reversal_returns_money_to_the_same_account(self):
         cash = self.account('Cash', 'Cash', 50000)
         bank = self.account('Bank', 'Bank', 50000)

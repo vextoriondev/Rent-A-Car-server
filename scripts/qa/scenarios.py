@@ -11,20 +11,18 @@ from decimal import Decimal as D
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import Api, ROOT  # noqa: E402
-from django.db.models import Sum  # noqa: E402
-from rentals.models import AccountTransaction  # noqa: E402
+from common import make_api, ROOT  # noqa: E402
 
 OUT = ROOT.parent / 'qa_audit'
-a = Api()
+a = make_api()
 RESULTS = []
+_qa = a.post(a.o('/tasin-accounts'), {'name': 'QA Scenario Cash', 'account_type': 'Cash', 'opening_balance': 2000000})[1]
+a.default_account, a.default_account_name = int(_qa['id']), 'QA Scenario Cash'     # every scenario payment moves THIS account only
 
 
 def kpi():
     f = a.get(a.o('/dashboard/kpis'))[1]['financials']
-    t = AccountTransaction.objects
-    inc = t.filter(transaction_type='Income').aggregate(s=Sum('amount'))['s'] or D(0)
-    exp = t.filter(transaction_type='Expense').aggregate(s=Sum('amount'))['s'] or D(0)
+    inc, exp = D(str(f['totalRevenue'])), D(str(f['totalExpenses']))        # cash-basis totals of all Income / Expense rows (the list endpoint is capped at 50)
     ac = a.get(a.o('/dashboard/kpis'))[1]['financials']['accrual']
     return {'accRevenue': D(str(ac['revenue'])), 'accExpenses': D(str(ac['expenses'])), 'accProfit': D(str(ac['netProfit'])), 'revenue': D(str(f['totalRevenue'])), 'expenses': D(str(f['totalExpenses'])), 'receivable': D(str(f['customerReceivable'])),
             'ownerPayable': D(str(f['ownerPayable'])), 'driverPayable': D(str(f['driverPayable'])), 'garagePayable': D(str(f['garagePayable'])),
