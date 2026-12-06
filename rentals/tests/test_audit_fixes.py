@@ -174,3 +174,28 @@ class DriverEarningsTests(AuditFixBase):
         rev = self.post(f'/drivers/{d}/earnings/{r1["entryId"]}/reverse', {'reason': 'entered by mistake'})
         self.assertEqual(rev.status_code, 200)
         self.assertEqual(self.get(f'/drivers/{d}/finance')['remainingSalaryDue'], '0.00')
+
+
+class StatementAndTenantTests(AuditFixBase):
+    def test_vehicle_statement_net_profit_includes_direct_expenses(self):
+        owner = self.party('/tasin-owners', {'name': 'O2', 'phone': '01700000032'})
+        v = self.post('/tasin-vehicles', {'registration': 'DHAKA GA 9', 'model': 'X', 'owner_id': owner, 'monthly_rent': 10000}).json()
+        for cat, amt in (('Fuel', 5000), ('Toll', 1000), ('Parking', 500)):
+            self.post('/tasin-expenses', {'date': '2026-12-05', 'category': cat, 'title': 't', 'amount': amt, 'vehicle_reg': 'DHAKA GA 9'})
+        f = self.get(f'/tasin-vehicle-search/{v["id"]}/statement')['financials']
+        self.assertEqual(f['directExpenses'], 6500.0)
+        self.assertEqual(f['netProfit'], 0 - 10000 - 6500)
+
+    def test_user_list_never_shows_other_tenants_users(self):
+        other = Organization.objects.create(name='Other tenant')
+        stranger = User.objects.create_user('stranger', password='x')
+        Membership.objects.create(organization=other, user=stranger, role='admin')
+        names = [u['username'] for u in self.get('/tasin-settings/users')]
+        self.assertIn('auditor', names)
+        self.assertNotIn('stranger', names)
+
+    def test_custom_income_goes_to_the_named_account(self):
+        a1 = self.account('Cash A', 'Cash', 1000)
+        a2 = self.account('Cash B', 'Cash', 1000)
+        self.post('/transactions/custom', {'transaction_type': 'Income', 'title': 'Ad', 'amount': 700, 'date': '2026-12-04', 'payment_method': 'Cash', 'account_id': a2})
+        self.assertEqual((self.bal(a1), self.bal(a2)), (D('1000'), D('1700')))

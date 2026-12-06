@@ -2343,39 +2343,7 @@ def list_system_users(request, org_id: int):
             'dateJoined': u.date_joined.isoformat() if hasattr(u, 'date_joined') and u.date_joined else ''
         })
 
-    # Include superusers/staff not in membership yet
-    for u in User.objects.all():
-        if u.pk in seen_ids:
-            continue
-        profile, _ = UserProfile.objects.get_or_create(
-            user=u,
-            defaults={
-                'organization': org,
-                'designation': 'Super Administrator' if is_super_admin(u, org) else 'Operations Staff',
-                'department': 'Executive' if is_super_admin(u, org) else 'Operations',
-                'status': 'Active' if u.is_active else 'Inactive',
-            }
-        )
-        mod_count = len(ALL_MODULE_KEYS) if is_super_admin(u, org) else UserModulePermission.objects.filter(organization=org, user=u, can_view=True).count()
-        users_list.append({
-            'id': str(u.pk),
-            'username': u.username,
-            'name': u.get_full_name() or u.username,
-            'email': u.email,
-            'role': 'super_admin' if is_super_admin(u, org) else 'staff',
-            'isSuperAdmin': bool(is_super_admin(u, org)),
-            'isMainAdmin': bool(profile.is_main_admin),
-            'isActive': u.is_active,
-            'phone': profile.phone,
-            'designation': profile.designation,
-            'department': profile.department,
-            'employeeId': profile.employee_id,
-            'status': profile.status,
-            'canManageUsers': bool(is_super_admin(u, org) or profile.is_main_admin),
-            'canApproveRequests': bool(is_super_admin(u, org) or profile.is_main_admin),
-            'modulesCount': mod_count,
-            'dateJoined': u.date_joined.isoformat() if hasattr(u, 'date_joined') and u.date_joined else ''
-        })
+    # Only members of THIS organization are listed: users of other tenants must never appear here (their ids would 404 on the permissions endpoint anyway)
     return users_list
 
 @router.post('/orgs/{org_id}/tasin-settings/users')
