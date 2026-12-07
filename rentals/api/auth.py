@@ -1,3 +1,5 @@
+import ipaddress
+import logging
 from django.contrib.auth import authenticate, get_user_model, login as auth_login, logout as auth_logout
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
@@ -7,10 +9,11 @@ from ninja.errors import HttpError
 from .errors import ApiError
 from ninja.utils import check_csrf
 from .. import policies, services
-from ..models import Organization, Membership, PartyUser, UserPreference
+from ..models import AuditEvent, Organization, Membership, PartyUser, UserPreference
 from ._shared import LoginIn, RegisterIn, PreferencesIn
 
 router = Router()
+logger = logging.getLogger(__name__)
 
 def require_csrf(request:HttpRequest):
     forbidden=check_csrf(request)
@@ -35,6 +38,23 @@ def update_preferences(request,payload:PreferencesIn):
 def csrf_cookie(request):
     return HttpResponse(status=204)
 
+def _record_login(request, user, action):
+    """Login history: one append-only audit row in every organization the account belongs to. Never blocks signing in."""
+    if not user:
+        return
+    forwarded = (request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0] or request.META.get('REMOTE_ADDR', '')).strip()
+    try:
+        ipaddress.ip_address(forwarded)
+    except ValueError:
+        forwarded = None
+    try:
+        with transaction.atomic():
+            for org_id in Membership.objects.filter(user=user).values_list('organization_id', flat=True):
+                AuditEvent.objects.create(organization_id=org_id, actor=user, action=action, target_type='user', target_id=str(user.pk), ip=forwarded,
+                                          after={'username': user.get_username(), 'device': request.META.get('HTTP_USER_AGENT', '')[:200]})
+    except Exception:
+        logger.exception('login history could not be written')
+
 @router.post('/auth/login',auth=None)
 def login_view(request,payload:LoginIn):
     from ..services import throttle
@@ -43,9 +63,11 @@ def login_view(request,payload:LoginIn):
     user=authenticate(request,username=username,password=payload.password)
     if not user:
         throttle.record_failure(request,username)
+        _record_login(request, get_user_model().objects.filter(username=username).first(), 'auth.login_failed')
         raise ApiError(401, 'incorrect_username_or_password')
     throttle.record_success(request,username)
     auth_login(request,user)
+    _record_login(request, user, 'auth.login')
     return {'user_id':user.pk,'username':user.get_username()}
 
 @router.post('/auth/logout',auth=None)

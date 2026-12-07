@@ -2040,23 +2040,21 @@ def search_vehicles_global(request, org_id: int, q: str = ''):
     } for v in qs]
 
 @router.get('/orgs/{org_id}/tasin-vehicle-search/{vehicle_id}/statement')
-def vehicle_full_statement(request, org_id: int, vehicle_id: int):
+def vehicle_full_statement(request, org_id: int, vehicle_id: int, date_from: Optional[Date] = None, date_to: Optional[Date] = None):
     org = _get_org(request, org_id)
     v = Vehicle.objects.filter(pk=vehicle_id, organization=org).select_related('owner', 'detail', 'detail__assigned_driver').first()
     if not v: raise ApiError(404, 'Vehicle not found')
+    if date_from and date_to and date_to < date_from: raise ApiError(422, 'The end date is before the start date')
     det = getattr(v, 'detail', None)
 
     duties = Duty.objects.filter(vehicle=v)
     maintenances = MaintenanceRecord.objects.filter(vehicle=v)
     papers = VehiclePaper.objects.filter(vehicle=v)
-
-    total_duty_income = sum(d.total_amount for d in duties.filter(status='Completed'))
-    total_maintenance = sum(m.total_cost for m in maintenances)
-    owner_rent = det.monthly_rent if det else D(0)
-    from django.db.models import Sum as _Sum
-    direct_expenses = AccountTransaction.objects.filter(
-        organization=org, vehicle_reg=v.registration, transaction_type='Expense'
-    ).exclude(category__in=['Maintenance']).aggregate(s=_Sum('amount'))['s'] or D(0)
+    if date_from:
+        duties, maintenances = duties.filter(date__gte=date_from), maintenances.filter(date__gte=date_from)
+    if date_to:
+        duties, maintenances = duties.filter(date__lte=date_to), maintenances.filter(date__lte=date_to)
+    pnl = calculate_vehicle_profitability(org, date_from, date_to, vehicle=v)['vehicles'][0]     # the same figures as the profitability report
 
     return {
         'vehicle': {
@@ -2072,11 +2070,19 @@ def vehicle_full_statement(request, org_id: int, vehicle_id: int):
             'driver': det.assigned_driver.name if det and det.assigned_driver else 'Unassigned'
         },
         'financials': {
-            'totalIncome': float(total_duty_income),
-            'ownerRent': float(owner_rent),
-            'maintenanceCost': float(total_maintenance),
-            'directExpenses': float(direct_expenses),
-            'netProfit': float(total_duty_income - owner_rent - total_maintenance - direct_expenses)
+            'dateFrom': date_from.isoformat() if date_from else '',
+            'dateTo': date_to.isoformat() if date_to else '',
+            'totalIncome': pnl['dutyIncome'],
+            'ownerRent': pnl['ownerRent'],
+            'rentMonths': pnl['rentMonths'],
+            'monthlyRent': pnl['monthlyRent'],
+            'maintenanceCost': pnl['maintenanceCost'],
+            'fuelCost': pnl['fuelCost'],
+            'driverAllowance': pnl['driverExpense'],
+            'otherExpense': pnl['otherExpense'],
+            'directExpenses': round(pnl['fuelCost'] + pnl['otherExpense'], 2),
+            'totalExpense': pnl['totalExpense'],
+            'netProfit': pnl['netProfit']
         },
         'papers': [{
             'id': p.pk,

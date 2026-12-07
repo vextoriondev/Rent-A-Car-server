@@ -184,7 +184,7 @@ class StatementAndTenantTests(AuditFixBase):
             self.post('/tasin-expenses', {'date': '2026-12-05', 'category': cat, 'title': 't', 'amount': amt, 'vehicle_reg': 'DHAKA GA 9'})
         f = self.get(f'/tasin-vehicle-search/{v["id"]}/statement')['financials']
         self.assertEqual(f['directExpenses'], 6500.0)
-        self.assertEqual(f['netProfit'], 0 - 10000 - 6500)
+        self.assertEqual((f['ownerRent'], f['netProfit']), (0.0, -6500.0))        # nothing accrued yet: a monthly rate alone is not a cost
 
     def test_user_list_never_shows_other_tenants_users(self):
         other = Organization.objects.create(name='Other tenant')
@@ -238,3 +238,36 @@ class VehicleStatusTests(AuditFixBase):
         self.assertEqual(self.status(v), 'On Duty')
         self.post(f'/tasin-duties/{d}/status', {'status': 'Completed'})
         self.assertEqual(self.status(v), 'Available')
+
+
+class VehiclePeriodProfitTests(AuditFixBase):
+    def test_every_figure_covers_the_same_period_and_matches_the_report(self):
+        owner = self.party('/tasin-owners', {'name': 'O4', 'phone': '01700000034'})
+        v = self.post('/tasin-vehicles', {'registration': 'DHAKA GA 8', 'model': 'X', 'owner_id': owner, 'monthly_rent': 10000, 'agreement_start': '2026-10-01'}).json()['id']
+        for period in ('2026-10', '2026-11'):
+            self.post('/rent-accruals', {'period': period})
+        for day, amount in (('2026-10-05', 30000), ('2026-11-05', 8000)):
+            d = self.post('/tasin-duties', {'date': day, 'client_name': 'C', 'vehicle_id': v, 'vehicle_reg': 'DHAKA GA 8', 'driver_name': 'D', 'pickup_location': 'a',
+                                            'destination': 'b', 'start_time': '09:00', 'agreed_rent': amount}).json()['id']
+            self.post(f'/tasin-duties/{d}/status', {'status': 'Completed'})
+        self.post('/tasin-expenses', {'date': '2026-10-06', 'category': 'Fuel', 'title': 't', 'amount': 2000, 'vehicle_reg': 'DHAKA GA 8'})
+        url = f'/tasin-vehicle-search/{v}/statement'
+        everything = self.get(url)['financials']
+        october = self.get(url + '?date_from=2026-10-01&date_to=2026-10-31')['financials']
+        november = self.get(url + '?date_from=2026-11-01&date_to=2026-11-30')['financials']
+        self.assertEqual((october['totalIncome'], october['ownerRent'], october['netProfit']), (30000.0, 10000.0, 18000.0))
+        self.assertEqual((november['totalIncome'], november['ownerRent'], november['netProfit']), (8000.0, 10000.0, -2000.0))
+        self.assertEqual((everything['rentMonths'], everything['netProfit']), (2, 16000.0))
+        row = self.get('/tasin-reports/vehicle-profitability?start_date=2026-10-01&end_date=2026-10-31')['vehicles'][0]
+        self.assertEqual(row['netProfit'], october['netProfit'])
+
+
+class LoginHistoryTests(AuditFixBase):
+    def test_successful_and_failed_logins_are_listed(self):
+        c = Client()
+        for password, status in (('wrong', 401), ('x', 200)):
+            r = c.post(f'{B}/auth/login', data=json.dumps({'username': 'auditor', 'password': password}), content_type='application/json', HTTP_USER_AGENT='TestBrowser')
+            self.assertEqual(r.status_code, status, r.content)
+        items = self.get('/audit-events?action=auth.')['items']
+        self.assertEqual([i['action'] for i in items], ['auth.login', 'auth.login_failed'])
+        self.assertEqual(items[0]['after']['device'], 'TestBrowser')
