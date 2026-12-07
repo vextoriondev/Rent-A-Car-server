@@ -1460,6 +1460,8 @@ def create_duty(request, org_id: int, payload: DutyIn):
         total_amount=total,
         status=payload.status
     )
+    if d.status == 'Running':
+        _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 def _duty_conflicts(org, payload, vehicle, driver, exclude_pk=None):
@@ -1505,6 +1507,20 @@ def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
 
+def _sync_duty_status(vehicle):
+    """'On Duty' follows the vehicle's Running duties; a vehicle in the garage or inactive is not touched."""
+    if not vehicle:
+        return
+    det, _ = VehicleDetail.objects.get_or_create(vehicle=vehicle)
+    running = Duty.objects.filter(vehicle=vehicle, status='Running').exists()
+    if running and det.status == 'Available':
+        det.status = 'On Duty'
+        det.save(update_fields=['status'])
+    elif not running and det.status == 'On Duty':
+        det.status = 'Available'
+        det.save(update_fields=['status'])
+
+
 @router.post('/orgs/{org_id}/tasin-duties/{duty_id}/status')
 def set_duty_status(request, org_id: int, duty_id: int, payload: DutyStatusIn):
     org = _get_org(request, org_id)
@@ -1512,14 +1528,7 @@ def set_duty_status(request, org_id: int, duty_id: int, payload: DutyStatusIn):
     if not d: raise ApiError(404, 'Duty not found')
     d.status = payload.status
     d.save()
-    # Update vehicle status if Running or Completed
-    if d.vehicle:
-        det, _ = VehicleDetail.objects.get_or_create(vehicle=d.vehicle)
-        if payload.status == 'Running':
-            det.status = 'On Duty'
-        elif payload.status == 'Completed':
-            det.status = 'Available'
-        det.save()
+    _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'status': d.status, 'success': True}
 
 # ─── MODULE 07: DAILY EXPENSES MANAGEMENT ─────────────────────────────────────
@@ -1733,7 +1742,7 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
         det, _ = VehicleDetail.objects.get_or_create(vehicle=v)
         if payload.status in ('Pending', 'In Progress'):
             det.status = 'In Garage'
-        elif payload.status in ('Completed', 'Delivered'):
+        elif payload.status in ('Completed', 'Delivered') and det.status == 'In Garage':
             det.status = 'Available'
         if payload.service_type == 'Oil Change':
             det.mobil_count += 1
@@ -1790,7 +1799,7 @@ def update_maintenance(request, org_id: int, mnt_id: int, payload: MaintenanceIn
         det, _ = VehicleDetail.objects.get_or_create(vehicle=v)
         if payload.status in ('Pending', 'In Progress'):
             det.status = 'In Garage'
-        elif payload.status in ('Completed', 'Delivered'):
+        elif payload.status in ('Completed', 'Delivered') and det.status == 'In Garage':
             det.status = 'Available'
         if payload.service_type == 'Oil Change':
             det.last_mobil_date = payload.date
@@ -1852,9 +1861,12 @@ def create_account(request, org_id: int, payload: FinancialAccountIn):
     return {'id': str(a.pk), 'accountId': a.account_id, 'name': a.name, 'success': True}
 
 @router.get('/orgs/{org_id}/tasin-transactions')
-def list_transactions(request, org_id: int):
+def list_transactions(request, org_id: int, limit: int = 0, offset: int = 0):
+    """The whole history by default: the Accounts screen totals, searches and exports it. `limit`/`offset` page it."""
     org = _get_org(request, org_id)
-    txns = AccountTransaction.objects.filter(organization=org)[:50]
+    txns = AccountTransaction.objects.filter(organization=org).order_by('-date', '-id')
+    offset = max(0, offset)
+    txns = txns[offset:offset + limit] if limit > 0 else txns[offset:]
     return [{
         'id': str(t.pk),
         'transactionId': t.transaction_id,

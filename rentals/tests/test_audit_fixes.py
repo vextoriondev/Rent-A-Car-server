@@ -199,3 +199,42 @@ class StatementAndTenantTests(AuditFixBase):
         a2 = self.account('Cash B', 'Cash', 1000)
         self.post('/transactions/custom', {'transaction_type': 'Income', 'title': 'Ad', 'amount': 700, 'date': '2026-12-04', 'payment_method': 'Cash', 'account_id': a2})
         self.assertEqual((self.bal(a1), self.bal(a2)), (D('1000'), D('1700')))
+
+
+class FullHistoryAndSalaryOracleTests(AuditFixBase):
+    def test_transaction_history_is_not_capped_and_pages(self):
+        self.account('Cash', 'Cash', 100000)
+        for i in range(55):
+            self.post('/tasin-expenses', {'date': '2026-12-05', 'category': 'Toll', 'title': f't{i}', 'amount': 10})
+        self.assertEqual(len(self.get('/tasin-transactions')), 55)
+        self.assertEqual(len(self.get('/tasin-transactions?limit=20&offset=40')), 15)
+
+    def test_salary_example_25000_bonus_food_overtime_previous_due_advance_fuel(self):
+        """gross 32,000 + previous 2,000 - advance 5,000 - fuel 3,000 = 26,000; paid 20,000; remaining 6,000."""
+        cash = self.account('Cash', 'Cash', 100000)
+        d = self.party('/tasin-drivers', {'name': 'D', 'phone': '01900000041', 'monthly_salary': 25000, 'previous_salary_due': 2000})
+        self.post(f'/drivers/{d}/advances', {'amount': 5000, 'date': '2026-12-01', 'payment_method': 'Cash'})
+        self.post(f'/drivers/{d}/fuel-gas', {'amount': 3000, 'date': '2026-12-02', 'direction': 'driver_owes', 'payment_method': 'Cash'})
+        for kind, amt in (('bonus', 2000), ('food_allowance', 1500), ('overtime', 3500)):
+            self.post(f'/drivers/{d}/earnings', {'kind': kind, 'amount': amt, 'date': '2026-12-03'})
+        before = self.bal(cash)
+        r = self.post(f'/drivers/{d}/salary-payments', {'salary_month': '2026-12', 'payment_date': '2026-12-06', 'advance_adjustment': 5000, 'fuel_gas_settlement': 3000,
+                                                        'fuel_gas_mode': 'salary_deduction', 'fuel_gas_direction': 'driver_owes', 'amount_paid': 20000, 'payment_method': 'Cash'}).json()
+        self.assertEqual((D(str(r['netPayable'])), D(str(r['remainingSalaryDue']))), (D('26000'), D('6000')))
+        self.assertEqual(self.bal(cash) - before, D('-20000'))
+
+
+class VehicleStatusTests(AuditFixBase):
+    def status(self, pk):
+        return [x for x in self.get('/tasin-vehicles') if x['id'] == pk][0]['status']
+
+    def test_running_duty_marks_vehicle_on_duty_and_old_maintenance_does_not_release_it(self):
+        owner = self.party('/tasin-owners', {'name': 'O3', 'phone': '01700000033'})
+        v = self.post('/tasin-vehicles', {'registration': 'DHAKA GA 7', 'model': 'X', 'owner_id': owner}).json()['id']
+        d = self.post('/tasin-duties', {'date': '2026-12-06', 'client_name': 'C', 'vehicle_id': v, 'vehicle_reg': 'DHAKA GA 7', 'driver_name': 'D', 'start_time': '09:00', 'end_time': '17:00',
+                                        'pickup_location': 'a', 'destination': 'b', 'agreed_rent': 100, 'status': 'Running'}).json()['id']
+        self.assertEqual(self.status(v), 'On Duty')
+        self.post('/tasin-maintenance', {'date': '2026-11-01', 'vehicle_reg': 'DHAKA GA 7', 'garage_name': 'G', 'service_type': 'Oil Change', 'problem_description': 'old', 'status': 'Completed'})
+        self.assertEqual(self.status(v), 'On Duty')
+        self.post(f'/tasin-duties/{d}/status', {'status': 'Completed'})
+        self.assertEqual(self.status(v), 'Available')

@@ -40,9 +40,9 @@ for kind in ('document', 'profile'):
         missing += 1
         name = it['fileName']
         if name.lower().endswith('.pdf'):
-            data, ct = make_pdf(f'{it["category"] or "Document"} (sample)', f'File: {name}|Restored demo file'), 'application/pdf'
+            data, ct = make_pdf(f'{it["category"] or "Document"} (sample)', f'File: {name}|Restored demo file r' + str(int(__import__('time').time()))), 'application/pdf'
         else:
-            data, ct = make_img(name, 'QA DEMO IMAGE', cols[n % 5], (600, 600) if kind == 'profile' else (900, 600)), 'image/jpeg'
+            data, ct = make_img(name, 'QA DEMO IMAGE r' + str(int(__import__('time').time())), cols[n % 5], (600, 600) if kind == 'profile' else (900, 600)), 'image/jpeg'
         r = a.s.post(f"{a.base}/orgs/{a.org}/files/{it['id']}/replace", files={'file': (name, data, ct)}, headers=a._h(), timeout=180)
         a.calls += 1
         if r.status_code == 200: restored += 1
