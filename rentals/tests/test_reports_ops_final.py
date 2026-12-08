@@ -223,3 +223,21 @@ class OwnerChargeReversalTests(Base):
         self.assertEqual(self.post(url, {'reason': 'wrong'}).status_code, 200)
         self.assertEqual(self.post(url, {'reason': 'wrong'}).status_code, 409)
         self.assertEqual(fin.balance(owner, fin.A.OWNER_PAYABLE), 0)
+
+
+class ExpenseReversalTests(Base):
+    def test_reversal_returns_the_money_once(self):
+        from rentals.models import FinancialAccount, Membership
+        from rentals.services.tasin import cash_totals
+        from rentals.models import AccountTransaction
+        acct = FinancialAccount.objects.filter(organization=self.org).first()
+        before = acct.current_balance
+        r = self.post('tasin-expenses', {'date': str(TODAY), 'category': 'Fuel', 'title': 'Diesel', 'amount': 300, 'account_name': acct.name})
+        self.assertEqual(r.status_code, 200, r.content)
+        Membership.objects.filter(user_id=self.c.session['_auth_user_id']).update(is_super_admin=True)
+        url = f"tasin-expenses/{r.json()['id']}/reverse"
+        self.assertEqual(self.post(url, {'reason': 'typed twice'}).status_code, 200)
+        self.assertEqual(self.post(url, {'reason': 'again'}).status_code, 409)
+        acct.refresh_from_db()
+        self.assertEqual(acct.current_balance, before)
+        self.assertEqual(cash_totals(AccountTransaction.objects.filter(organization=self.org)), (0, 0))

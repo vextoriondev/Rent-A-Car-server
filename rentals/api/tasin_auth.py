@@ -72,7 +72,7 @@ def required_permission(method: str, rest: str):
         action = 'view'                                   # read-only POSTs
     elif rest.endswith('/status'):
         action = 'edit'
-    elif rest.startswith('tasin-invoices') and rest.endswith(('/void', '/reverse')):
+    elif rest.startswith(('tasin-invoices', 'tasin-expenses')) and rest.endswith(('/void', '/reverse')):
         action = 'approve'                                # undoing money needs more than data entry
     elif rest.startswith('backup'):
         action = 'export'

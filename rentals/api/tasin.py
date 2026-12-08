@@ -1437,8 +1437,12 @@ def list_daily_expenses(request, org_id: int, date_val: str | None = None, categ
         qs = qs.filter(date=date_val)
     if category and category != 'All':
         qs = qs.filter(category=category)
+    qs = qs.exclude(category__startswith='Reversal')
+    undone = set(AccountTransaction.objects.filter(organization=org, idempotency_key__startswith='expense-rev:').values_list('idempotency_key', flat=True))
     return [{
         'id': str(t.pk),
+        'reversed': f'expense-rev:{t.pk}' in undone,
+        'reversible': t.transaction_id.startswith('EXP-'),
         'expenseId': t.transaction_id,
         'date': t.date.isoformat(),
         'category': t.category,
@@ -1489,6 +1493,26 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom, idem: O
           fin.move_balance(acct, -payload.amount)
       fin_events.daily_expense(org, t, payload.title, _resolve_actor(request, org))
     return {'id': str(t.pk), 'expenseId': t.transaction_id, 'amount': float(t.amount), 'success': True}
+
+@router.post('/orgs/{org_id}/tasin-expenses/{expense_id}/reverse')
+def reverse_daily_expense(request, org_id: int, expense_id: int, payload: ReasonOnlyIn):
+    """Undo a wrongly recorded expense: the money returns to the account it came from and both entries stay in the books."""
+    org = _get_org(request, org_id)
+    actor = _resolve_actor(request, org)
+    reason = payload.reason.strip()
+    if not reason:
+        raise fin.FinanceError('reason_required', 'A reason is required')
+    with transaction.atomic():
+        t = AccountTransaction.objects.select_for_update().filter(pk=expense_id, organization=org, transaction_type='Expense').first()
+        if not t or not t.transaction_id.startswith('EXP-'):
+            raise ApiError(404, 'Expense not found. Salary, owner and garage payments are reversed from their own screens.')
+        key = f'expense-rev:{t.pk}'
+        if AccountTransaction.objects.filter(organization=org, idempotency_key=key).exists():
+            raise fin.FinanceError('already_reversed', 'Already reversed', status=409)
+        fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
+                              f'Reversal of {t.transaction_id}: {reason}', t.vehicle_reg, 'expense_reversal', key, account=t.from_account)
+        audit(org, actor, 'expense.reverse', 'transaction', t.pk, reason=reason)
+    return {'id': str(t.pk), 'success': True}
 
 # ─── MODULE 08: MAINTENANCE & GARAGE MANAGEMENT ───────────────────────────────
 
