@@ -143,3 +143,24 @@ class MaintenanceTests(Base):
         self.assertEqual((m.total_cost, self.due(), SparePart.objects.get(pk=self.part).quantity), (3500, 1000, 0))
         self.assertEqual(self.put(pk, labour=1200, parts=2500).status_code, 200)
         self.assertEqual(self.due(), 1200)
+
+
+class DueAndCashTests(Base):
+    def test_aging_comes_from_real_dates(self):
+        from datetime import timedelta
+        from rentals.services import finance as fin
+        client = self.clients[0] if hasattr(self, 'clients') else None
+        from rentals.models import Party
+        client = client or Party.objects.filter(organization=self.org, kind=Party.Kind.CUSTOMER).first()
+        fin.set_opening_balance(self.org, client, None, 'receivable', 5000, TODAY - timedelta(days=75))
+        row = next(r for r in self.c.get(f'/api/v1/orgs/{self.org.pk}/tasin-due-collection').json()['clients'] if r['id'] == str(client.pk))
+        self.assertEqual((row['overdueDays'], row['aging']['61-90'], row['status']), (75, 5000, 'overdue'))
+
+    def test_a_reversal_cancels_its_original_instead_of_counting_twice(self):
+        from rentals.models import AccountTransaction
+        from rentals.services.tasin import cash_totals, accrual_summary
+        for i, (kind, category, amount) in enumerate([('Expense', 'Fuel', 900), ('Income', 'Reversal: Fuel', 900),
+                                                     ('Income', 'Customer Collection', 400), ('Expense', 'Reversal: Customer Collection', 400)]):
+            AccountTransaction.objects.create(organization=self.org, transaction_id=f'T{i}', date=TODAY, transaction_type=kind, category=category, amount=amount)
+        self.assertEqual(cash_totals(AccountTransaction.objects.filter(organization=self.org)), (0, 0))
+        self.assertEqual(accrual_summary(self.org)['operatingExpenses'], 0)

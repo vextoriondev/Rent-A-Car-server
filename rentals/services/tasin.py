@@ -33,6 +33,53 @@ _SETTLEMENT_CATEGORIES = {'Owner Payment', 'Driver Salary', 'Garage Bill', 'Driv
                           'Customer Collection', 'Fuel/Gas Settlement', 'Money Transfer'}
 
 
+def cash_totals(qs):
+    """(money in, money out) for a set of account transactions. A reversal is not new money: 'Reversal: X' cancels the
+    original on its own side instead of appearing as income or expense of its own."""
+    income = expense = D(0)
+    for r in qs.values('transaction_type', 'category').annotate(s=Sum('amount')).order_by():
+        reversal = (r['category'] or '').startswith('Reversal')
+        if r['transaction_type'] == 'Income':
+            if reversal:
+                expense -= r['s']
+            else:
+                income += r['s']
+        elif r['transaction_type'] == 'Expense':
+            if reversal:
+                income -= r['s']
+            else:
+                expense += r['s']
+    return income, expense
+
+
+def client_aging(org, balances):
+    """{client_id: (overdue_days, {bucket: amount})} for clients who owe money. Invoiced debt ages from the invoice due date.
+    Debt without an invoice ages from its ledger entries, newest first (collections settle the oldest). What neither can date is 'undated'."""
+    from ..models import PartyLedgerEntry as E
+    today = date.today()
+    invoices, charges = {}, {}
+    for client_id, total, paid, due, issued in TasinInvoice.objects.filter(organization=org, client_id__in=balances).exclude(status='Cancelled')             .order_by('-due_date').values_list('client_id', 'total_amount', 'paid_amount', 'due_date', 'issue_date'):
+        if total > paid:
+            invoices.setdefault(client_id, []).append((total - paid, due or issued))
+    for client_id, delta, on_date in E.objects.filter(organization=org, party_id__in=balances, account='client_receivable', delta__gt=0, reversed_by__isnull=True)             .exclude(entry_type__in=['invoice', 'reversal']).order_by('-date', '-pk').values_list('party_id', 'delta', 'date'):
+        charges.setdefault(client_id, []).append((delta, on_date))
+    result = {}
+    for client_id, balance in balances.items():
+        left, oldest = balance, 0
+        buckets = {'0-30': D(0), '31-60': D(0), '61-90': D(0), '90+': D(0), 'undated': D(0)}
+        for amount, since in invoices.get(client_id, []) + charges.get(client_id, []):
+            part = min(left, amount)
+            if part <= 0:
+                break
+            days = max((today - since).days, 0)
+            oldest = max(oldest, days)
+            buckets['0-30' if days <= 30 else '31-60' if days <= 60 else '61-90' if days <= 90 else '90+'] += part
+            left -= part
+        buckets['undated'] = left
+        result[client_id] = (oldest, buckets)
+    return result
+
+
 def accrual_summary(org: Organization):
     """Profit as the business earned it, separate from cash movement.
     revenue  = invoiced amounts + other (non-collection) income
@@ -42,6 +89,11 @@ def accrual_summary(org: Organization):
     ZERO = D(0)
     invoiced = TasinInvoice.objects.filter(organization=org).exclude(status='Cancelled').aggregate(s=Sum('total_amount'))['s'] or ZERO
     other_income = AccountTransaction.objects.filter(organization=org, transaction_type='Income').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+    # a reversed income or expense that was counted is taken out again
+    def reversed_amount(kind):
+        return AccountTransaction.objects.filter(organization=org, transaction_type=kind, category__startswith='Reversal: ') \
+            .exclude(category__in={f'Reversal: {c}' for c in _SETTLEMENT_CATEGORIES | {'Maintenance'}}).aggregate(s=Sum('amount'))['s'] or ZERO
+    other_income -= reversed_amount('Expense')
 
     def accrued(account):
         base = E.objects.filter(organization=org, account=account, entry_type='accrual').aggregate(s=Sum('delta'))['s'] or ZERO
@@ -51,6 +103,7 @@ def accrual_summary(org: Organization):
     salary = accrued('driver_salary')
     maintenance = MaintenanceRecord.objects.filter(organization=org).aggregate(s=Sum('total_cost'))['s'] or ZERO
     operating = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+    operating -= reversed_amount('Income')
     revenue = invoiced + other_income
     expenses = rent + salary + maintenance + operating
     return {'basis': 'accrual', 'revenue': float(revenue), 'invoiced': float(invoiced), 'otherIncome': float(other_income),
@@ -102,20 +155,18 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     today_revenue = sum(d.total_amount for d in today_duties.exclude(status='Cancelled'))
 
     # Expenses for today
-    today_txns = AccountTransaction.objects.filter(organization=org, date=target_date, transaction_type='Expense')
-    today_expenses = sum(t.amount for t in today_txns)
+    ledger = AccountTransaction.objects.filter(organization=org)
+    today_expenses = cash_totals(ledger.filter(date=target_date))[1]
 
     # Overall totals
-    all_income = AccountTransaction.objects.filter(organization=org, transaction_type='Income').aggregate(s=Sum('amount'))['s'] or D(0)
-    all_expense = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').aggregate(s=Sum('amount'))['s'] or D(0)
+    all_income, all_expense = cash_totals(ledger)
 
     # Actual DB Collections & Owner Payments (replaces hardcoded frontend multipliers)
-    real_collections = AccountTransaction.objects.filter(
-        organization=org, transaction_type='Income', category__icontains='Collection'
-    ).aggregate(s=Sum('amount'))['s']
-    if not real_collections:
-        real_collections = sum((c.detail.total_collected_client) for c in clients if getattr(c, 'detail', None))
-    total_collection = float(real_collections or all_income)
+    collection_rows = ledger.filter(category__icontains='Collection')
+    if collection_rows.exists():
+        total_collection = float(cash_totals(collection_rows)[0])
+    else:
+        total_collection = float(sum(c.detail.total_collected_client for c in clients if getattr(c, 'detail', None)) or all_income)
 
     real_owner_payments = sum((o.detail.total_paid_owner) for o in owners if getattr(o, 'detail', None))
     if not real_owner_payments:
@@ -129,10 +180,8 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     cur_y = target_date.year
     prev_m = 12 if cur_m == 1 else cur_m - 1
     prev_y = cur_y - 1 if cur_m == 1 else cur_y
-    cur_month_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date__year=cur_y, date__month=cur_m).aggregate(s=Sum('amount'))['s'] or D(0)
-    prev_month_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date__year=prev_y, date__month=prev_m).aggregate(s=Sum('amount'))['s'] or D(0)
-    cur_month_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date__year=cur_y, date__month=cur_m).aggregate(s=Sum('amount'))['s'] or D(0)
-    prev_month_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date__year=prev_y, date__month=prev_m).aggregate(s=Sum('amount'))['s'] or D(0)
+    cur_month_inc, cur_month_exp = cash_totals(ledger.filter(date__year=cur_y, date__month=cur_m))
+    prev_month_inc, prev_month_exp = cash_totals(ledger.filter(date__year=prev_y, date__month=prev_m))
     
     rev_diff = float(cur_month_inc - prev_month_inc)
     rev_pct = round(((float(cur_month_inc - prev_month_inc) / float(prev_month_inc)) * 100), 1) if prev_month_inc > 0 else (100.0 if cur_month_inc > 0 else 0.0)
@@ -148,8 +197,7 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     if period == 'Daily':
         for i in range(6, -1, -1):
             d = target_date - timedelta(days=i)
-            d_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date=d).aggregate(s=Sum('amount'))['s'] or D(0)
-            d_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date=d).aggregate(s=Sum('amount'))['s'] or D(0)
+            d_inc, d_exp = cash_totals(ledger.filter(date=d))
             monthly_chart.append({
                 'month': d.strftime('%a %d'),
                 'income': float(d_inc),
@@ -160,8 +208,7 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
         for i in range(3, -1, -1):
             w_start = target_date - timedelta(days=(i * 7 + 6))
             w_end = target_date - timedelta(days=(i * 7))
-            w_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date__gte=w_start, date__lte=w_end).aggregate(s=Sum('amount'))['s'] or D(0)
-            w_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date__gte=w_start, date__lte=w_end).aggregate(s=Sum('amount'))['s'] or D(0)
+            w_inc, w_exp = cash_totals(ledger.filter(date__gte=w_start, date__lte=w_end))
             monthly_chart.append({
                 'month': f'Wk {4 - i}',
                 'income': float(w_inc),
@@ -171,8 +218,7 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     elif period == 'Yearly':
         current_y = target_date.year
         for y in range(current_y - 2, current_y + 1):
-            y_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date__year=y).aggregate(s=Sum('amount'))['s'] or D(0)
-            y_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date__year=y).aggregate(s=Sum('amount'))['s'] or D(0)
+            y_inc, y_exp = cash_totals(ledger.filter(date__year=y))
             monthly_chart.append({
                 'month': str(y),
                 'income': float(y_inc),
@@ -186,8 +232,7 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
         for i in range(5, -1, -1):
             m = ((base_month - 1 - i) % 12) + 1
             y = base_year if (base_month - i) > 0 else base_year - 1
-            m_inc = AccountTransaction.objects.filter(organization=org, transaction_type='Income', date__year=y, date__month=m).aggregate(s=Sum('amount'))['s'] or D(0)
-            m_exp = AccountTransaction.objects.filter(organization=org, transaction_type='Expense', date__year=y, date__month=m).aggregate(s=Sum('amount'))['s'] or D(0)
+            m_inc, m_exp = cash_totals(ledger.filter(date__year=y, date__month=m))
             monthly_chart.append({
                 'month': month_names[m - 1],
                 'income': float(m_inc),
@@ -643,11 +688,8 @@ def calculate_previous_month_comparison(org: Organization):
     curr_txns = AccountTransaction.objects.filter(organization=org, date__gte=curr_start, date__lte=today)
     prev_txns = AccountTransaction.objects.filter(organization=org, date__gte=prev_start, date__lte=prev_end)
     
-    curr_rev = curr_txns.filter(transaction_type='Income').aggregate(s=Sum('amount'))['s'] or D(0)
-    prev_rev = prev_txns.filter(transaction_type='Income').aggregate(s=Sum('amount'))['s'] or D(0)
-    
-    curr_exp = curr_txns.filter(transaction_type='Expense').aggregate(s=Sum('amount'))['s'] or D(0)
-    prev_exp = prev_txns.filter(transaction_type='Expense').aggregate(s=Sum('amount'))['s'] or D(0)
+    curr_rev, curr_exp = cash_totals(curr_txns)
+    prev_rev, prev_exp = cash_totals(prev_txns)
     
     curr_profit = curr_rev - curr_exp
     prev_profit = prev_rev - prev_exp

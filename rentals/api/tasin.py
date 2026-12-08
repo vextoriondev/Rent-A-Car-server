@@ -1843,10 +1843,14 @@ def transfer_money(request, org_id: int, payload: TransferIn, idem: Optional[str
 
 @router.get('/orgs/{org_id}/tasin-due-collection')
 def due_collection_summary(request, org_id: int):
+    from ..services.tasin import client_aging
     org = _get_org(request, org_id)
     # 1. Clients
     clients = Party.objects.filter(organization=org, kind=Party.Kind.CUSTOMER).select_related('detail')
     client_dues = []
+    clients = list(clients)
+    owed = {c.pk: c.detail.total_receivable_client - c.detail.total_collected_client for c in clients if getattr(c, 'detail', None)}
+    aging = client_aging(org, {pk: amount for pk, amount in owed.items() if amount > 0})
     for c in clients:
         det = getattr(c, 'detail', None)
         rec = det.total_receivable_client if det else D(0)
@@ -1860,8 +1864,9 @@ def due_collection_summary(request, org_id: int):
             'totalInvoice': float(rec),
             'paid': float(col),
             'remaining': float(rem),
-            'overdueDays': 15 if rem > 0 else 0,
-            'status': 'overdue' if rem > 0 else 'paid'
+            'overdueDays': aging[c.pk][0] if rem > 0 else 0,
+            'aging': {k: float(v) for k, v in aging[c.pk][1].items()} if rem > 0 else {},
+            'status': ('overdue' if aging[c.pk][0] > 0 else 'partial') if rem > 0 else 'paid'
         })
 
     # 2. Owners
@@ -3230,6 +3235,8 @@ def update_due_followup_status(request, org_id: int, followup_id: int, status: s
     f = DueFollowUp.objects.filter(pk=followup_id, organization=org).first()
     if not f:
         raise ApiError(404, 'Follow-up not found')
+    if status not in ('Pending', 'Completed', 'Overdue'):
+        raise ApiError(422, 'Status must be Pending, Completed or Overdue')
     f.status = status
     f.save()
     return {'id': str(f.pk), 'status': f.status, 'success': True}
