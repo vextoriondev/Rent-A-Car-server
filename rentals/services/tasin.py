@@ -44,7 +44,7 @@ def accrual_summary(org: Organization):
     Collections, owner/salary/garage payments, advances and transfers only move cash or settle a payable, so they are excluded."""
     from ..models import PartyLedgerEntry as E
     ZERO = D(0)
-    invoiced = TasinInvoice.objects.filter(organization=org).aggregate(s=Sum('total_amount'))['s'] or ZERO
+    invoiced = TasinInvoice.objects.filter(organization=org).exclude(status='Cancelled').aggregate(s=Sum('total_amount'))['s'] or ZERO
     other_income = AccountTransaction.objects.filter(organization=org, transaction_type='Income').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
 
     def accrued(account):

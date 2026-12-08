@@ -8,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Sum, Q, ProtectedError
 from django.http import HttpRequest
-from ninja import Router, Schema
+from ninja import Router, Schema, Header
 from ninja.errors import HttpError
 from django.utils import timezone
 from .errors import ApiError
@@ -21,6 +21,7 @@ from ..models import (
     CustomReminder, TripDispatch, PrivateDocument, Agreement,
     UserProfile, UserModulePermission, AccessRequest, AuditEvent
 )
+from ..services import tasin_invoices as tasin_inv
 from ..services.tasin import (
     get_dashboard_kpis, get_or_create_company_profile,
     generate_invoice_number, calculate_vehicle_profitability,
@@ -610,12 +611,12 @@ def update_owner(request, org_id: int, owner_id: int, payload: OwnerIn):
     return {'id': str(p.pk), 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-owners/{owner_id}/payments')
-def pay_owner(request, org_id: int, owner_id: int, payload: PaymentActionIn):
+def pay_owner(request, org_id: int, owner_id: int, payload: PaymentActionIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     p = Party.objects.filter(pk=owner_id, organization=org, kind=Party.Kind.OWNER).first()
     if not p: raise ApiError(404, 'Owner not found')
     entry, remaining, _ = fin.party_payment(org, owner_id, 'owner', _resolve_actor(request, org), payload.amount, payload.date or date.today(),
-                                            payload.payment_method, payload.reference, payload.note)
+                                            payload.payment_method, payload.reference, payload.note, key=(idem or '')[:80] or None)
     return {'success': True, 'owner': p.name, 'amountPaid': float(payload.amount), 'remainingDue': float(remaining)}
 
 @router.delete('/orgs/{org_id}/tasin-owners/{owner_id}')
@@ -930,14 +931,15 @@ def update_driver(request, org_id: int, driver_id: int, payload: DriverIn):
     return {'id': str(d.pk), 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-drivers/{driver_id}/payments')
-def pay_driver(request, org_id: int, driver_id: int, payload: PaymentActionIn):
+def pay_driver(request, org_id: int, driver_id: int, payload: PaymentActionIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     """Ad-hoc salary payout. Posts through the party ledger (capped at the salary due); use the salary-payments
     workflow for month settlement with advance / fuel-gas adjustment."""
     org = _get_org(request, org_id)
     actor = _resolve_actor(request, org)
     amount = fin.money(payload.amount)
     on_date = payload.date or date.today()
-    d, remaining = fin.salary_payout(org, driver_id, actor, amount, on_date, payload.payment_method, payload.reference, payload.note)
+    d, remaining = fin.salary_payout(org, driver_id, actor, amount, on_date, payload.payment_method, payload.reference, payload.note,
+                                     unique_key=f'driverpay:{idem[:80]}' if idem else None)
     return {'success': True, 'driver': d.name, 'amountPaid': float(amount), 'remainingDue': float(remaining)}
 
 @router.delete('/orgs/{org_id}/tasin-drivers/{driver_id}')
@@ -1090,12 +1092,13 @@ def create_client(request, org_id: int, payload: ClientIn):
     return {'id': str(c.pk), 'clientId': f'CLT-{c.pk:03d}', 'name': c.name, 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-clients/{client_id}/collections')
-def collect_client_payment(request, org_id: int, client_id: int, payload: PaymentActionIn):
+def collect_client_payment(request, org_id: int, client_id: int, payload: PaymentActionIn,
+                           idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     c = Party.objects.filter(pk=client_id, organization=org, kind=Party.Kind.CUSTOMER).first()
     if not c: raise ApiError(404, 'Client not found')
     entry, remaining, _ = fin.party_payment(org, client_id, 'customer', _resolve_actor(request, org), payload.amount, payload.date or date.today(),
-                                            payload.payment_method, payload.reference, payload.note)
+                                            payload.payment_method, payload.reference, payload.note, key=(idem or '')[:80] or None)
     return {'success': True, 'client': c.name, 'amountCollected': float(payload.amount), 'remainingDue': float(remaining)}
 
 @router.put('/orgs/{org_id}/tasin-clients/{client_id}')
@@ -1110,7 +1113,7 @@ def update_client(request, org_id: int, client_id: int, payload: ClientIn):
     det, _ = PartyDetail.objects.get_or_create(party=c)
     det.contact_person = payload.contact_person.strip()
     det.present_address = payload.address.strip()
-    det.billing_address = payload.billing_address.strip() or payload.address.strip()
+    det.billing_address = payload.billing_address.strip() or det.billing_address or payload.address.strip()
     det.trade_license = payload.trade_license.strip()
     det.client_type = payload.client_type
     det.status = payload.status
@@ -1167,82 +1170,35 @@ def list_invoices(request, org_id: int, client_id: Optional[int] = None, status:
     } for inv in qs]
 
 @router.post('/orgs/{org_id}/tasin-invoices')
-def create_invoice(request, org_id: int, payload: InvoiceCreateIn):
+def create_invoice(request, org_id: int, payload: InvoiceCreateIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     client = Party.objects.filter(pk=payload.client_id, organization=org, kind=Party.Kind.CUSTOMER).first()
     if not client: raise ApiError(404, 'Client not found')
+    inv, replayed = tasin_inv.create(org, client, _resolve_actor(request, org), payload, generate_invoice_number, key=(idem or '')[:80])
+    return {'id': str(inv.pk), 'invoiceNumber': inv.invoice_number, 'totalAmount': float(inv.total_amount), 'status': inv.status,
+            'replayed': replayed, 'success': True}
 
-    with transaction.atomic():
-        invoice_num = generate_invoice_number(org)
-        inv = TasinInvoice.objects.create(
-            organization=org,
-            invoice_number=invoice_num,
-            client=client,
-            client_name=client.name,
-            issue_date=payload.issue_date,
-            due_date=payload.due_date,
-            discount=payload.discount,
-            tax=payload.tax,
-            notes=payload.notes or '',
-            status='Sent'
-        )
 
-        subtotal = D(0)
-        # 1. Attach duties
-        if payload.duty_ids:
-            duties = Duty.objects.filter(pk__in=payload.duty_ids, organization=org, is_invoiced=False)
-            for d in duties:
-                item_total = d.total_amount
-                subtotal += item_total
-                TasinInvoiceItem.objects.create(
-                    invoice=inv,
-                    duty=d,
-                    description=f"Trip on {d.date}: {d.vehicle_reg} ({d.pickup_location} → {d.destination})",
-                    quantity=D(1),
-                    unit_price=item_total,
-                    total_price=item_total
-                )
-                d.is_invoiced = True
-                d.invoice = inv
-                d.save()
+class ReasonOnlyIn(Schema):
+    reason: str
 
-        # 2. Attach custom items
-        if payload.custom_items:
-            for ci in payload.custom_items:
-                tot = ci.quantity * ci.unit_price
-                subtotal += tot
-                TasinInvoiceItem.objects.create(
-                    invoice=inv,
-                    description=ci.description,
-                    quantity=ci.quantity,
-                    unit_price=ci.unit_price,
-                    total_price=tot
-                )
 
-        if payload.discount < 0 or payload.tax < 0:
-            raise fin.FinanceError('invalid_amount', 'Discount and tax cannot be negative')
-        if payload.discount > subtotal + payload.tax:
-            # never silently clamp to zero: the invoice would show a discount that was not really given
-            raise fin.FinanceError('discount_exceeds_total', f'The discount (৳{payload.discount}) is larger than the invoice amount (৳{subtotal + payload.tax})')
-        inv.subtotal = subtotal
-        inv.total_amount = subtotal - payload.discount + payload.tax
-        inv.save()
+def _invoice_state(inv, **extra):
+    return {'success': True, 'invoiceNumber': inv.invoice_number, 'paidAmount': float(inv.paid_amount),
+            'remainingDue': 0.0 if inv.status == 'Cancelled' else float(inv.remaining_due), 'status': inv.status, **extra}
 
-        # Update client receivable
-        fin.lock_party(org, client.pk)
-        if inv.total_amount > 0:
-            fin.post_entry(org, client, fin.A.CLIENT_RECEIVABLE, fin.T.INVOICE, inv.total_amount, inv.issue_date, None,
-                           unique_key=f'invoice:{inv.pk}', reference=inv.invoice_number, description=f'Invoice {inv.invoice_number}',
-                           source_type='invoice', source_id=str(inv.pk))
-            fin_events.invoice_raised(org, inv, _resolve_actor(request, org))
 
-    return {
-        'id': str(inv.pk),
-        'invoiceNumber': inv.invoice_number,
-        'totalAmount': float(inv.total_amount),
-        'status': inv.status,
-        'success': True
-    }
+@router.post('/orgs/{org_id}/tasin-invoices/{invoice_id}/void')
+def void_tasin_invoice(request, org_id: int, invoice_id: int, payload: ReasonOnlyIn):
+    org = _get_org(request, org_id)
+    return _invoice_state(tasin_inv.void(org, invoice_id, _resolve_actor(request, org), payload.reason))
+
+
+@router.post('/orgs/{org_id}/tasin-invoices/{invoice_id}/payments/{payment_id}/reverse')
+def reverse_invoice_payment(request, org_id: int, invoice_id: int, payment_id: int, payload: ReasonOnlyIn):
+    org = _get_org(request, org_id)
+    return _invoice_state(tasin_inv.reverse_payment(org, invoice_id, payment_id, _resolve_actor(request, org), payload.reason))
+
 
 @router.get('/orgs/{org_id}/tasin-invoices/{invoice_id}')
 def get_invoice(request, org_id: int, invoice_id: int):
@@ -1285,82 +1241,12 @@ def get_invoice(request, org_id: int, invoice_id: int):
     }
 
 @router.post('/orgs/{org_id}/tasin-invoices/{invoice_id}/payments')
-def record_invoice_payment(request, org_id: int, invoice_id: int, payload: InvoicePaymentIn):
+def record_invoice_payment(request, org_id: int, invoice_id: int, payload: InvoicePaymentIn,
+                           idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
-    with transaction.atomic():
-        inv = TasinInvoice.objects.select_for_update().filter(pk=invoice_id, organization=org).first()
-        if not inv: raise ApiError(404, 'Invoice not found')
-
-        rem = inv.total_amount - inv.paid_amount
-        if payload.amount <= 0:
-            raise ApiError(422, 'Payment amount must be greater than zero')
-        if payload.amount > rem:
-            raise ApiError(422, f'Payment amount (৳{payload.amount}) exceeds remaining due (৳{rem})')
-
-        p_count = inv.payments.count() + 1
-        pay_id = f"PAY-{inv.invoice_number}-{p_count:02d}"
-
-        account = None
-        if payload.account_id:
-            account = FinancialAccount.objects.select_for_update().filter(pk=payload.account_id, organization=org).first()
-        if not account:
-            # no account chosen: use the first active account of the kind that matches the payment method (Cash / Bank / Mobile Banking)
-            want = {'Cash': 'Cash', 'Bank Transfer': 'Bank', 'Mobile Banking': 'Mobile Banking'}.get(payload.payment_method)
-            qs = FinancialAccount.objects.select_for_update().filter(organization=org, is_active=True)
-            account = (qs.filter(account_type=want).first() if want else None) or qs.first()
-
-        if account:
-            account.current_balance += payload.amount
-            account.save()
-
-        p = TasinInvoicePayment.objects.create(
-            invoice=inv,
-            payment_id=pay_id,
-            date=payload.date,
-            amount=payload.amount,
-            payment_method=payload.payment_method,
-            account=account,
-            reference=payload.reference or '',
-            notes=payload.notes or ''
-        )
-
-        inv.paid_amount += payload.amount
-        if inv.paid_amount >= inv.total_amount:
-            inv.status = 'Paid'
-        else:
-            inv.status = 'Partially Paid'
-        inv.save()
-
-        # Update client collections
-        fin.lock_party(org, inv.client_id)
-        fin.post_entry(org, inv.client, fin.A.CLIENT_RECEIVABLE, fin.T.PAYMENT, -payload.amount, payload.date, None,
-                       unique_key=f'invpay:{inv.pk}:{p_count}', payment_method=payload.payment_method, reference=payload.reference or inv.invoice_number,
-                       description=f'Payment for {inv.invoice_number}', source_type='invoice_payment', source_id=str(inv.pk))
-
-        # Record transaction in accounts ledger
-        receipt = AccountTransaction.objects.create(
-            organization=org,
-            transaction_id=fin.new_txn_id('TXN'),     # unique: a per-second timestamp collided when several receipts were posted in the same second
-            date=payload.date,
-            transaction_type='Income',
-            category='Customer Collection',
-            related_person=inv.client_name,
-            amount=payload.amount,
-            payment_method=payload.payment_method,
-            reference=payload.reference or inv.invoice_number,
-            description=f"Invoice Payment for {inv.invoice_number}: {payload.notes or 'Settlement'}",
-            to_account=account
-        )
-        fin_events.invoice_payment(org, inv, p, receipt.transaction_id, _resolve_actor(request, org))
-
-    return {
-        'success': True,
-        'invoiceNumber': inv.invoice_number,
-        'amountPaid': float(payload.amount),
-        'paidAmount': float(inv.paid_amount),
-        'remainingDue': float(inv.remaining_due),
-        'status': inv.status
-    }
+    inv, replayed = tasin_inv.pay(org, invoice_id, _resolve_actor(request, org), payload.amount, payload.date, payload.payment_method,
+                                  payload.account_id, payload.reference or '', payload.notes or '', key=(idem or '')[:80])
+    return _invoice_state(inv, amountPaid=float(payload.amount), replayed=replayed)
 
 # ─── MODULE 06: DAILY OPERATIONS / DUTY MANAGEMENT ───────────────────────────
 
@@ -1526,10 +1412,13 @@ def _sync_duty_status(vehicle):
 @router.post('/orgs/{org_id}/tasin-duties/{duty_id}/status')
 def set_duty_status(request, org_id: int, duty_id: int, payload: DutyStatusIn):
     org = _get_org(request, org_id)
-    d = Duty.objects.filter(pk=duty_id, organization=org).first()
-    if not d: raise ApiError(404, 'Duty not found')
-    d.status = payload.status
-    d.save()
+    with transaction.atomic():
+        d = Duty.objects.select_for_update().filter(pk=duty_id, organization=org).first()
+        if not d: raise ApiError(404, 'Duty not found')
+        if d.is_invoiced and payload.status == 'Cancelled':
+            raise fin.FinanceError('duty_invoiced', 'This duty is on an invoice. Cancel the invoice first, then cancel the duty.', status=409)
+        d.status = payload.status
+        d.save()
     _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'status': d.status, 'success': True}
 
@@ -1557,8 +1446,12 @@ def list_daily_expenses(request, org_id: int, date_val: str | None = None, categ
     } for t in qs]
 
 @router.post('/orgs/{org_id}/tasin-expenses')
-def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
+def record_daily_expense(request, org_id: int, payload: ExpenseInCustom, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
+    key = f'expense:{idem[:80]}' if idem else None
+    prior = AccountTransaction.objects.filter(organization=org, idempotency_key=key).first() if key else None
+    if prior:
+        return {'id': str(prior.pk), 'expenseId': prior.transaction_id, 'amount': float(prior.amount), 'success': True, 'replayed': True}
     fin.money(payload.amount, field='Expense amount')
     if not payload.category.strip():
         raise fin.FinanceError('category_required', 'Expense category is required')
@@ -1568,14 +1461,14 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom):
         dup = AccountTransaction.objects.filter(organization=org, reference=payload.reference.strip()).first()
         if dup:
             raise ApiError(409, f"Transaction with reference '{payload.reference}' already exists ({dup.transaction_id})")
-    count = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').count() + 1
     with transaction.atomic():
       # the expense is paid from a real account: the one named in the form, else the first account of the payment method's kind
       acct = (FinancialAccount.objects.select_for_update().filter(organization=org, name=payload.account_name, is_active=True).first()
               or fin.resolve_account(org, payload.payment_method))
       t = AccountTransaction.objects.create(
         organization=org,
-        transaction_id=f'EXP-{count:03d}',
+        transaction_id=fin.new_txn_id('EXP'),
+        idempotency_key=key,
         date=payload.date,
         transaction_type='Expense',
         category=payload.category,
@@ -1632,10 +1525,10 @@ def create_garage(request, org_id: int, payload: GarageIn):
     return {'id': str(g.pk), 'garageId': g.garage_id, 'name': g.name, 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-garages/{garage_id}/payments')
-def record_garage_payment(request, org_id: int, garage_id: int, payload: PaymentActionIn):
+def record_garage_payment(request, org_id: int, garage_id: int, payload: PaymentActionIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     entry, outstanding, _ = garage_svc.pay_garage(org, garage_id, _resolve_actor(request, org), payload.amount, payload.date or date.today(),
-                                                   payload.payment_method, payload.reference, payload.note)
+                                                   payload.payment_method, payload.reference, payload.note, key=(idem or '')[:80] or None)
     g = Garage.objects.get(pk=garage_id)
     return {'success': True, 'garage': g.name, 'amountPaid': float(payload.amount), 'remainingDue': float(outstanding)}
 
@@ -1884,7 +1777,7 @@ def list_transactions(request, org_id: int, limit: int = 0, offset: int = 0):
     } for t in txns]
 
 @router.post('/orgs/{org_id}/tasin-accounts/transfer')
-def transfer_money(request, org_id: int, payload: TransferIn):
+def transfer_money(request, org_id: int, payload: TransferIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     if payload.from_account_id == payload.to_account_id: raise ApiError(422, 'Choose two different accounts for a transfer')
     fin.money(payload.amount, field='Transfer amount')
@@ -1893,14 +1786,17 @@ def transfer_money(request, org_id: int, payload: TransferIn):
         locked = {x.pk: x for x in FinancialAccount.objects.select_for_update().filter(pk__in=[payload.from_account_id, payload.to_account_id], organization=org).order_by('pk')}
         from_acc, to_acc = locked.get(payload.from_account_id), locked.get(payload.to_account_id)
         if not from_acc or not to_acc: raise ApiError(404, 'Account not found')
+        key = f'transfer:{idem[:80]}' if idem else None
+        if key and AccountTransaction.objects.filter(organization=org, idempotency_key=key).exists():
+            return {'success': True, 'from': from_acc.name, 'to': to_acc.name, 'amount': float(payload.amount), 'replayed': True}
         if from_acc.current_balance < payload.amount: raise ApiError(422, 'Insufficient funds')
         fin.move_balance(from_acc, -payload.amount)
         fin.move_balance(to_acc, payload.amount)
 
-        count = AccountTransaction.objects.filter(organization=org).count() + 1
         moved = AccountTransaction.objects.create(
             organization=org,
-            transaction_id=f'TXN-{count:03d}',
+            transaction_id=fin.new_txn_id('TXN'),
+            idempotency_key=key,
             date=payload.date or date.today(),
             transaction_type='Transfer',
             category='Money Transfer',

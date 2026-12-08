@@ -307,6 +307,8 @@ class TasinInvoice(models.Model):
 
     @property
     def remaining_due(self):
+        if self.status == 'Cancelled':
+            return 0.0
         return max(0, float(self.total_amount - self.paid_amount))
 
 class TasinInvoiceItem(models.Model):

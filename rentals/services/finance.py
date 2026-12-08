@@ -401,6 +401,8 @@ def salary_payout(org, driver_id, user, amount, on_date, method='Cash', referenc
     """Ad-hoc salary payout through the party ledger, capped at the salary due. -> (driver, remaining_due)."""
     with transaction.atomic():
         d = lock_party(org, driver_id, 'driver')
+        if unique_key and E.objects.filter(organization=org, unique_key=unique_key).exists():
+            return d, balance(d, A.DRIVER_SALARY)                      # replay: already paid
         ensure_salary_accrual(org, d, on_date, user)
         bal = balance(d, A.DRIVER_SALARY)
         if amount > bal:
@@ -635,6 +637,9 @@ def party_payment(org, party_id, kind, user, amount, on_date, method='Cash', ref
         txn = _post_account_txn(org, user, on_date, 'Expense' if kind == 'owner' else 'Income', 'Owner Payment' if kind == 'owner' else 'Customer Collection',
                           party.name, amount, method, reference, f'{"Payment to owner" if kind == "owner" else "Payment received from client"} {party.name}: {note}',
                           vehicle.registration if vehicle else '', f'{kind}_payment', key and f'{kind}pay-txn:{key}')
+        if kind == 'customer' and created:
+            from . import tasin_invoices                                # money collected at client level settles the invoices too
+            tasin_invoices.allocate_collection(org, party, amount, bal, on_date, method, txn.to_account, reference, note)
         audit(org, user, f'{kind}.payment', 'party', party.pk, after={'amount': amount, 'date': on_date})
         if created:
             fin_events.ledger_payment(org, entry, party, kind, balance(party, account), txn, user, vehicle)
@@ -723,7 +728,10 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
             inv = TasinInvoice.objects.select_for_update().filter(pk=invoice_id, organization=org).first()
             if not inv:
                 raise FinanceError('invoice_not_found', 'Invoice not found', status=404)
-            rem = inv.total_amount - inv.paid_amount
+            if inv.status == 'Cancelled':
+                raise FinanceError('invoice_void', 'This invoice has been cancelled', status=409)
+            client = lock_party(org, inv.client_id)
+            rem = min(inv.total_amount - inv.paid_amount, max(balance(client, A.CLIENT_RECEIVABLE), ZERO))
             if amount > rem:
                 raise FinanceError('exceeds_invoice', f'Payment (৳{amount}) exceeds the invoice balance (৳{rem})')
             count = inv.payments.count() + 1
@@ -737,7 +745,7 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
                        payment_method=method, reference=ref, description=f'Payment for {inv.invoice_number}', source_type='invoice_payment', source_id=str(inv.pk))
             counterparty = counterparty or inv.client_name
         txn = _post_account_txn(org, user, on_date, 'Income' if direction == 'receive' else 'Expense',
-                                'Vehicle Payment Received' if direction == 'receive' else 'Vehicle Payment Made', counterparty, amount, method, ref,
+                                'Customer Collection' if inv else ('Vehicle Payment Received' if direction == 'receive' else 'Vehicle Payment Made'), counterparty, amount, method, ref,
                                 description, vehicle.registration, 'vehicle_payment', f'vehpay:{key}' if key else None)
         audit(org, user, f'vehicle.payment.{direction}', 'vehicle', vehicle.pk, after={'amount': amount, 'reference': ref, 'invoice': invoice_id})
         fin_events.vehicle_payment(org, txn, direction, vehicle, party, inv, user)
