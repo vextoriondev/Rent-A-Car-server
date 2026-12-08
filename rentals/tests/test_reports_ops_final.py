@@ -91,3 +91,55 @@ class ReportAndCompanyTests(Base):
         self.assertEqual(r.status_code, 200)
         p = CompanyProfile.objects.get(organization=self.org)
         self.assertEqual((p.bin, p.tin, p.phone, p.address), ('', '', '', ''))
+
+
+class MaintenanceTests(Base):
+    def setUp(self):
+        super().setUp()
+        from rentals.models import Garage
+        self.garage = Garage.objects.create(organization=self.org, name='Motors', mobile='01700000000')
+        self.part = self.post('spare-parts', {'part_code': 'OIL', 'name': 'Oil', 'quantity': 5, 'cost_per_unit': 500}).json()['id']
+
+    def body(self, labour=4000, garage='Motors', parts=0):
+        return {'vehicle_reg': 'DHA-1', 'garage_name': garage, 'date': str(TODAY), 'problem_description': 'x', 'labour_cost': labour, 'parts_cost': parts}
+
+    def job(self, **kw):
+        r = self.post('tasin-maintenance', self.body(**kw))
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()['id']
+
+    def put(self, pk, **kw):
+        return self.c.put(f'/api/v1/orgs/{self.org.pk}/tasin-maintenance/{pk}', data=json.dumps(self.body(**kw)), content_type='application/json')
+
+    def due(self):
+        from rentals.services.garage import garage_balance
+        return garage_balance(self.garage)
+
+    def pay(self, amount):
+        self.assertEqual(self.post(f'tasin-garages/{self.garage.pk}/payments', {'amount': amount}).status_code, 200)
+
+    def test_correcting_an_unknown_garage_name_bills_the_garage(self):
+        pk = self.job(garage='Motrs')
+        self.assertEqual(self.due(), 0)
+        self.assertEqual(self.put(pk).status_code, 200)
+        self.assertEqual(self.due(), 4000)
+
+    def test_paid_job_cannot_be_deleted_or_reduced(self):
+        pk = self.job()
+        self.pay(4000)
+        boss = self.c.session['_auth_user_id']
+        from rentals.models import Membership
+        Membership.objects.filter(user_id=boss).update(is_super_admin=True)
+        self.assertEqual(self.c.delete(f'/api/v1/orgs/{self.org.pk}/tasin-maintenance/{pk}').status_code, 409)
+        self.assertEqual(self.put(pk, labour=1000).status_code, 409)
+        self.assertEqual(self.due(), 0)
+
+    def test_stock_cannot_go_negative_and_own_parts_are_not_billed_to_the_garage(self):
+        pk = self.job(labour=1000)
+        self.assertEqual(self.post(f'spare-parts/{self.part}/consume', {'maintenance_id': int(pk), 'quantity': 9}).status_code, 422)
+        self.assertEqual(self.post(f'spare-parts/{self.part}/consume', {'maintenance_id': int(pk), 'quantity': 5}).status_code, 200)
+        from rentals.models import MaintenanceRecord, SparePart
+        m = MaintenanceRecord.objects.get(pk=pk)
+        self.assertEqual((m.total_cost, self.due(), SparePart.objects.get(pk=self.part).quantity), (3500, 1000, 0))
+        self.assertEqual(self.put(pk, labour=1200, parts=2500).status_code, 200)
+        self.assertEqual(self.due(), 1200)

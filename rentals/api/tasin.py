@@ -6,7 +6,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Sum, Q, ProtectedError
+from django.db.models import Sum, Q, ProtectedError, F
 from django.http import HttpRequest
 from ninja import Router, Schema, Header
 from ninja.errors import HttpError
@@ -1601,6 +1601,18 @@ def list_maintenance(request, org_id: int):
         'status': m.status
     } for m in qs]
 
+def _stock_parts_cost(m):
+    """Parts issued from the company's own stock are part of the job cost but are not owed to the garage."""
+    return m.consumptions.aggregate(s=Sum('total_cost'))['s'] or D(0)
+
+
+def _require_not_paid(org, garage, reduction):
+    """Taking `reduction` off a garage account must not turn money already paid into a negative balance."""
+    garage_svc.lock_garage(org, garage.pk)
+    if reduction > 0 and garage_svc.garage_balance(garage) < reduction:
+        raise fin.FinanceError('maintenance_settled', f'{garage.name} has already been paid for this job. Reverse the garage payment first.', status=409)
+
+
 @router.post('/orgs/{org_id}/tasin-maintenance')
 def create_maintenance(request, org_id: int, payload: MaintenanceIn):
     org = _get_org(request, org_id)
@@ -1629,9 +1641,12 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
     # Garage payable: an auditable ledger bill (the Garage.total_bill counter is rewritten from the ledger)
     g = Garage.objects.filter(organization=org, name=payload.garage_name.strip()).first()
     if g:
-        with transaction.atomic():
-            garage_svc.lock_garage(org, g.pk)
-            garage_svc.bill_for_maintenance(org, g, m, _resolve_actor(request, org))
+        m.garage = g
+        m.save(update_fields=['garage'])
+        if m.total_cost > 0:
+            with transaction.atomic():
+                garage_svc.lock_garage(org, g.pk)
+                garage_svc.bill_for_maintenance(org, g, m, _resolve_actor(request, org))
     # Update vehicle status and mobil count if applicable
     v = Vehicle.objects.filter(organization=org, registration=payload.vehicle_reg.strip()).first()
     if v:
@@ -1649,45 +1664,52 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
 @router.put('/orgs/{org_id}/tasin-maintenance/{mnt_id}')
 def update_maintenance(request, org_id: int, mnt_id: int, payload: MaintenanceIn):
     org = _get_org(request, org_id)
-    m = MaintenanceRecord.objects.filter(pk=mnt_id, organization=org).first()
-    if not m: raise ApiError(404, 'Maintenance record not found')
     custom_purpose = _clean_purpose(payload)
     _check_costs(payload)
-    old_total = m.total_cost
-    old_garage_name = m.garage_name
-    new_total = payload.labour_cost + payload.parts_cost
-
-    m.vehicle_reg = payload.vehicle_reg.strip()
-    m.vehicle = Vehicle.objects.filter(organization=org, registration=m.vehicle_reg).first()
-    m.garage_name = payload.garage_name.strip()
-    m.date = payload.date
-    m.problem_description = payload.problem_description.strip()
-    m.service_type = payload.service_type
-    m.custom_purpose = custom_purpose
-    m.parts_details = payload.parts_details.strip()
-    m.labour_cost = payload.labour_cost
-    m.parts_cost = payload.parts_cost
-    m.total_cost = new_total
-    m.expected_delivery = payload.expected_delivery
-    m.actual_delivery = payload.actual_delivery
-    m.status = payload.status
-    m.save()
-
-    # Adjust garage payable through the ledger (a changed garage moves the bill from the old garage to the new one)
     actor = _resolve_actor(request, org)
-    g = Garage.objects.filter(organization=org, name=payload.garage_name.strip()).first()
-    old_g = Garage.objects.filter(organization=org, name=old_garage_name).first()
     with transaction.atomic():
-        if old_g and g and old_g.pk != g.pk:
-            garage_svc.lock_garage(org, old_g.pk)
-            m.total_cost = old_total
-            garage_svc.cancel_maintenance_bill(org, old_g, m, actor)
-            m.total_cost = new_total
-            garage_svc.lock_garage(org, g.pk)
-            garage_svc.bill_for_maintenance(org, g, m, actor)
-        elif g and new_total != old_total:
-            garage_svc.lock_garage(org, g.pk)
-            garage_svc.adjust_for_maintenance(org, g, m, old_total, actor)
+        m = MaintenanceRecord.objects.select_for_update().filter(pk=mnt_id, organization=org).first()
+        if not m: raise ApiError(404, 'Maintenance record not found')
+        stock = _stock_parts_cost(m)
+        if payload.parts_cost < stock:
+            raise fin.FinanceError('parts_below_issued', f'Parts cost cannot be lower than the ৳{stock} already issued from stock')
+        old_total = m.total_cost
+        old_g = m.garage or Garage.objects.filter(organization=org, name=m.garage_name).first()
+        g = Garage.objects.filter(organization=org, name=payload.garage_name.strip()).first()
+
+        m.vehicle_reg = payload.vehicle_reg.strip()
+        m.vehicle = Vehicle.objects.filter(organization=org, registration=m.vehicle_reg).first()
+        m.garage, m.garage_name = g, payload.garage_name.strip()
+        m.date = payload.date
+        m.problem_description = payload.problem_description.strip()
+        m.service_type = payload.service_type
+        m.custom_purpose = custom_purpose
+        m.parts_details = payload.parts_details.strip()
+        m.labour_cost = payload.labour_cost
+        m.parts_cost = payload.parts_cost
+        m.total_cost = payload.labour_cost + payload.parts_cost
+        m.expected_delivery = payload.expected_delivery
+        m.actual_delivery = payload.actual_delivery
+        m.status = payload.status
+        m.save()
+
+        # The garage ledger follows the job: what the garage is owed = job cost less parts from our own stock
+        old_billable, new_billable = old_total - stock, m.total_cost - stock
+        if old_g and (not g or g.pk != old_g.pk):
+            _require_not_paid(org, old_g, old_billable)
+            if old_billable:
+                m.total_cost = old_billable
+                garage_svc.cancel_maintenance_bill(org, old_g, m, actor)
+        if g and (not old_g or g.pk != old_g.pk):       # newly assigned (including a corrected garage name) or moved
+            if new_billable > 0:
+                garage_svc.lock_garage(org, g.pk)
+                m.total_cost = new_billable
+                garage_svc.bill_for_maintenance(org, g, m, actor)
+        elif g and new_billable != old_billable:
+            _require_not_paid(org, g, old_billable - new_billable)
+            m.total_cost = new_billable
+            garage_svc.adjust_for_maintenance(org, g, m, old_billable, actor)
+        m.total_cost = payload.labour_cost + payload.parts_cost
 
     # Update vehicle status and mobil count if applicable
     v = Vehicle.objects.filter(organization=org, registration=payload.vehicle_reg.strip()).first()
@@ -1705,21 +1727,27 @@ def update_maintenance(request, org_id: int, mnt_id: int, payload: MaintenanceIn
 
 @router.delete('/orgs/{org_id}/tasin-maintenance/{mnt_id}')
 def delete_maintenance(request, org_id: int, mnt_id: int):
+    """Remove a job that has not been paid for. Its garage bill is reversed in the ledger and issued parts go back to stock."""
     org = _get_org(request, org_id)
-    m = MaintenanceRecord.objects.filter(pk=mnt_id, organization=org).first()
-    if not m: raise ApiError(404, 'Maintenance record not found')
-    g = Garage.objects.filter(organization=org, name=m.garage_name).first()
-    if g:
-        with transaction.atomic():
-            garage_svc.lock_garage(org, g.pk)
+    with transaction.atomic():
+        m = MaintenanceRecord.objects.select_for_update().filter(pk=mnt_id, organization=org).first()
+        if not m: raise ApiError(404, 'Maintenance record not found')
+        g = m.garage or Garage.objects.filter(organization=org, name=m.garage_name).first()
+        stock = _stock_parts_cost(m)
+        if g and m.total_cost - stock > 0:
+            _require_not_paid(org, g, m.total_cost - stock)
+            m.total_cost -= stock
             garage_svc.cancel_maintenance_bill(org, g, m, _resolve_actor(request, org))
-    v = Vehicle.objects.filter(organization=org, registration=m.vehicle_reg).first()
-    if v:
-        det = getattr(v, 'detail', None)
+        for used in m.consumptions.select_related('spare_part'):
+            SparePart.objects.filter(pk=used.spare_part_id).update(quantity=F('quantity') + used.quantity)
+        v = Vehicle.objects.filter(organization=org, registration=m.vehicle_reg).first()
+        det = getattr(v, 'detail', None) if v else None
         if det and det.status == 'In Garage':
             det.status = 'Available'
             det.save()
-    m.delete()
+        from ..services.audit import audit as _audit
+        _audit(org, _resolve_actor(request, org), 'maintenance.delete', 'maintenance', m.pk, before={'id': m.maintenance_id, 'total': m.total_cost, 'garage': m.garage_name})
+        m.delete()
     return {'id': str(mnt_id), 'success': True}
 
 # ─── MODULE 10: ACCOUNTS & TRANSACTIONS ───────────────────────────────────────
@@ -3110,6 +3138,10 @@ def list_spare_parts(request, org_id: int):
 @router.post('/orgs/{org_id}/spare-parts')
 def create_or_update_spare_part(request, org_id: int, payload: SparePartIn):
     org = _get_org(request, org_id)
+    if not payload.name.strip() or not payload.part_code.strip():
+        raise fin.FinanceError('invalid_item', 'Part code and name are required')
+    if payload.quantity < 0 or payload.cost_per_unit < 0 or payload.low_stock_threshold < 0:
+        raise fin.FinanceError('invalid_amount', 'Stock, price and reorder level cannot be negative')
     p, created = SparePart.objects.update_or_create(
         organization=org,
         part_code=payload.part_code.strip(),
@@ -3129,29 +3161,25 @@ def create_or_update_spare_part(request, org_id: int, payload: SparePartIn):
 @router.post('/orgs/{org_id}/spare-parts/{part_id}/consume')
 def consume_spare_part(request, org_id: int, part_id: int, payload: PartConsumeIn):
     org = _get_org(request, org_id)
-    part = SparePart.objects.filter(pk=part_id, organization=org).first()
-    if not part:
-        raise ApiError(404, 'Spare part not found')
-    mnt = MaintenanceRecord.objects.filter(pk=payload.maintenance_id, organization=org).first()
-    if not mnt:
-        raise ApiError(404, 'Maintenance record not found')
-        
+    if payload.quantity <= 0:
+        raise fin.FinanceError('invalid_amount', 'Quantity must be more than zero')
     with transaction.atomic():
+        part = SparePart.objects.select_for_update().filter(pk=part_id, organization=org).first()
+        if not part:
+            raise ApiError(404, 'Spare part not found')
+        mnt = MaintenanceRecord.objects.select_for_update().filter(pk=payload.maintenance_id, organization=org).first()
+        if not mnt:
+            raise ApiError(404, 'Maintenance record not found')
+        if payload.quantity > part.quantity:
+            raise fin.FinanceError('not_enough_stock', f'Only {part.quantity} {part.unit} of {part.name} in stock')
         part.quantity -= payload.quantity
         part.save()
-        total_c = payload.quantity * part.cost_per_unit
-        c = PartConsumption.objects.create(
-            maintenance_record=mnt,
-            spare_part=part,
-            quantity=payload.quantity,
-            unit_cost=part.cost_per_unit,
-            total_cost=total_c,
-            date=payload.date or date.today()
-        )
+        total_c = fin.money(payload.quantity * part.cost_per_unit) if part.cost_per_unit else D(0)
+        c = PartConsumption.objects.create(maintenance_record=mnt, spare_part=part, quantity=payload.quantity, unit_cost=part.cost_per_unit,
+                                           total_cost=total_c, date=payload.date or date.today())
         mnt.parts_cost += total_c
         mnt.total_cost += total_c
         mnt.save()
-        
     return {'id': str(c.pk), 'remainingStock': float(part.quantity), 'costAdded': float(total_c), 'success': True}
 
 # ─── MODULE 11: DEBTOR FOLLOW-UP MANAGEMENT ───────────────────────────────────
