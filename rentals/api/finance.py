@@ -94,6 +94,11 @@ class DriverEarningIn(Schema):
     reference: str = ''
 
 
+class SalaryRunIn(Schema):
+    period: str
+    dry_run: bool = False
+
+
 class ReverseIn(Schema):
     reason: str = ''
 
@@ -257,6 +262,12 @@ def driver_earning_reverse(request, org_id: int, driver_id: int, entry_id: int, 
     org, user = _ctx(request, org_id, 'drivers', 'approve')
     rev = fin.reverse_driver_earning(org, driver_id, entry_id, user, payload.reason)
     return {'success': True, 'reversalId': rev.pk, 'salaryPayable': fin.S(fin.balance(rev.party, fin.A.DRIVER_SALARY))}
+
+
+@router.post('/orgs/{org_id}/salary-accruals')
+def salary_run(request, org_id: int, payload: SalaryRunIn):
+    org, user = _ctx(request, org_id, 'drivers', 'create')
+    return fin.accrue_salaries(org, user, payload.period, payload.dry_run)
 
 
 @router.post('/orgs/{org_id}/salary-payments/{payment_id}/reverse')

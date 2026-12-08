@@ -252,6 +252,36 @@ def ensure_salary_accrual(org, driver, month, user=None):
                       period=month, description=f'Monthly salary {month}', source_type='salary')
 
 
+def accrue_salaries(org, user, period, dry_run=False):
+    """Post one month's salary for every active driver. Safe to run again: a driver's month is posted only once.
+    The full monthly salary is used; drivers who joined part-way through the month are flagged, not prorated."""
+    period = month_key(period)
+    first, last = month_bounds(period)
+    if first > date.today():
+        raise FinanceError('future_period', 'Salaries cannot be generated for a future month')
+    created, skipped = [], []
+    drivers = Party.objects.filter(organization=org, kind=Party.Kind.DRIVER).select_related('detail').order_by('name')
+    for d in drivers:
+        det = getattr(d, 'detail', None)
+        row = {'driverId': d.pk, 'name': d.name, 'amount': S(det.monthly_salary if det else ZERO)}
+        joined = det.joining_date if det else None
+        if not det or det.status == 'Inactive' or (det.monthly_salary or ZERO) <= 0 or (joined and joined > last):
+            continue
+        row['joinedMidMonth'] = bool(joined and joined > first)
+        with transaction.atomic():
+            lock_party(org, d.pk, 'driver')
+            if E.objects.filter(organization=org, unique_key=f'salary:{d.pk}:{period}').exists():
+                skipped.append(row)
+                continue
+            if not dry_run:
+                ensure_salary_accrual(org, d, period, user)
+            created.append(row)
+    if created and not dry_run:
+        audit(org, user, 'driver.salary.generate', 'organization', org.pk, after={'period': period, 'drivers': len(created)})
+    return {'period': period, 'dryRun': dry_run, 'created': created, 'alreadyPosted': skipped,
+            'total': S(sum((Decimal(str(r['amount'])) for r in created), ZERO))}
+
+
 def issue_advance(org, driver, user, amount, on_date, method='Cash', reference='', description='', key=None):
     amount = money(amount)
     with transaction.atomic():

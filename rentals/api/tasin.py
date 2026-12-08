@@ -1774,11 +1774,23 @@ def list_accounts(request, org_id: int):
 @router.post('/orgs/{org_id}/tasin-accounts')
 def create_account(request, org_id: int, payload: FinancialAccountIn):
     org = _get_org(request, org_id)
-    count = FinancialAccount.objects.filter(organization=org).count() + 1
-    a = FinancialAccount.objects.create(
-        organization=org,
-        account_id=f'ACC-{count:03d}',
-        name=payload.name.strip(),
+    name = payload.name.strip()
+    if not name:
+        raise fin.FinanceError('name_required', 'Enter the account name')
+    if payload.opening_balance < 0:
+        raise fin.FinanceError('invalid_amount', 'The opening balance cannot be negative')
+    with transaction.atomic():
+        Organization.objects.select_for_update().get(pk=org.pk)     # one account number at a time
+        existing = FinancialAccount.objects.filter(organization=org)
+        if existing.filter(name__iexact=name, account_number=payload.account_number.strip()).exists():
+            raise fin.FinanceError('duplicate_account', f'The account {name} already exists', status=409)
+        number = existing.count() + 1
+        while existing.filter(account_id=f'ACC-{number:03d}').exists():
+            number += 1
+        a = FinancialAccount.objects.create(
+            organization=org,
+            account_id=f'ACC-{number:03d}',
+            name=name,
         account_number=payload.account_number.strip(),
         account_type=payload.account_type,
         bank_name=payload.bank_name.strip(),

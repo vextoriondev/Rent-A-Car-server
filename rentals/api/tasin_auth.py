@@ -23,7 +23,7 @@ PARTY_MODULE = {'owner': 'owners', 'driver': 'drivers', 'customer': 'clients'}
 # (regex on the part after /orgs/{id}/, module). First match wins.
 RULES = [
     (r'^parties/\d+/', PARTY),
-    (r'^(drivers/\d+/(finance|advances|fuel-gas|salary-payments|earnings)|salary-payments/\d+/reverse|replacements)(/|$)', 'drivers'),
+    (r'^(drivers/\d+/(finance|advances|fuel-gas|salary-payments|earnings)|salary-payments/\d+/reverse|salary-accruals|replacements)(/|$)', 'drivers'),
     (r'^(owners/\d+/(finance|ledger-payments)|rent-accruals)(/|$)', 'owners'),
     (r'^clients/\d+/(finance|ledger-payments)$', 'clients'),
     (r'^vehicles/\d+/documents$', 'agreements'),

@@ -186,3 +186,26 @@ class BackupTests(Base):
         self.assertEqual((data['format'], len(data['records'])), ('tasin-org-backup/1', data['recordCount']))
         self.assertTrue(data['counts']['rentals.party'] >= 1 and data['counts']['rentals.vehicle'] >= 1)
         self.assertTrue(all(r['fields']['password'].startswith('!') for r in data['records'] if r['model'] == 'auth.user'))
+
+
+class SalaryRunTests(Base):
+    def test_a_month_is_generated_once(self):
+        from rentals.models import Party, PartyDetail
+        from rentals.services import finance as fin
+        d = Party.objects.create(organization=self.org, kind=Party.Kind.DRIVER, name='Karim', phone='01700000001')
+        PartyDetail.objects.create(party=d, monthly_salary=20000)
+        body = {'period': TODAY.strftime('%Y-%m')}
+        r = self.post('salary-accruals', {**body, 'dry_run': True})
+        self.assertEqual((r.status_code, len(r.json().get('created', []))), (200, 1), r.content)
+        self.assertEqual(fin.balance(d, fin.A.DRIVER_SALARY), 0)
+        self.assertEqual(self.post('salary-accruals', body).status_code, 200)
+        self.assertEqual(self.post('salary-accruals', body).json()['created'], [])
+        self.assertEqual(fin.balance(d, fin.A.DRIVER_SALARY), 20000)
+
+
+class AccountValidationTests(Base):
+    def test_negative_opening_and_duplicate_accounts_are_refused(self):
+        body = {'name': 'Petty', 'account_type': 'Cash', 'opening_balance': -1}
+        self.assertEqual(self.post('tasin-accounts', body).status_code, 422)
+        self.assertEqual(self.post('tasin-accounts', {**body, 'opening_balance': 0}).status_code, 200)
+        self.assertEqual(self.post('tasin-accounts', {**body, 'opening_balance': 0}).status_code, 409)
