@@ -170,6 +170,7 @@ class TasinAgreement(models.Model):
     final_content = models.TextField(blank=True, help_text='Generated agreement text saved at finalization')
     attachment = models.CharField(max_length=255, blank=True)
     status = models.CharField(max_length=10, default='draft')  # draft | final | ended
+    renewed_from = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='renewals')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

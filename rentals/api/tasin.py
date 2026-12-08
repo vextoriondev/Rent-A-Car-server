@@ -18,7 +18,7 @@ from ..models import (
     VehiclePaper, FinancialAccount, AccountTransaction, SystemAlert, CompanyProfile,
     TasinInvoice, TasinInvoiceItem, TasinInvoicePayment,
     DriverAttendance, SparePart, PartConsumption, DueFollowUp,
-    CustomReminder, TripDispatch, PrivateDocument, Agreement,
+    CustomReminder, TripDispatch, PrivateDocument, Agreement, TasinAgreement,
     UserProfile, UserModulePermission, AccessRequest, AuditEvent
 )
 from ..services import tasin_invoices as tasin_inv
@@ -368,7 +368,8 @@ class AttendanceIn(Schema):
     notes: Optional[str] = ''
 
 class DispatchIn(Schema):
-    channel: Literal['SMS', 'WhatsApp'] = 'SMS'
+    channel: str = 'SMS'            # 'SMS' or 'WhatsApp', any capitalisation
+    notes: str = ''
 
 class SparePartIn(Schema):
     part_code: str
@@ -3040,9 +3041,11 @@ def list_driver_attendance(request, org_id: int, year: Optional[int] = None, mon
 @router.post('/orgs/{org_id}/driver-attendance')
 def record_attendance(request, org_id: int, payload: AttendanceIn):
     org = _get_org(request, org_id)
-    driver = Party.objects.filter(pk=payload.driver_id, organization=org).first()
+    driver = Party.objects.filter(pk=payload.driver_id, organization=org, kind=Party.Kind.DRIVER).first()
     if not driver:
         raise ApiError(404, 'Driver not found')
+    if payload.duty_id and not Duty.objects.filter(pk=payload.duty_id, organization=org).exists():
+        raise ApiError(404, 'Duty not found')
     att, created = DriverAttendance.objects.update_or_create(
         organization=org,
         driver=driver,
@@ -3063,7 +3066,10 @@ def dispatch_duty(request, org_id: int, duty_id: int, payload: DispatchIn):
     duty = Duty.objects.filter(pk=duty_id, organization=org).first()
     if not duty:
         raise ApiError(404, 'Duty not found')
-    return dispatch_duty_trip_sheet(duty, payload.channel)
+    channel = {'sms': 'SMS', 'whatsapp': 'WhatsApp'}.get(payload.channel.strip().lower())
+    if not channel:
+        raise ApiError(422, 'Channel must be SMS or WhatsApp')
+    return dispatch_duty_trip_sheet(duty, channel, payload.notes)
 
 @router.get('/orgs/{org_id}/duties/{duty_id}/dispatches')
 def get_duty_dispatches(request, org_id: int, duty_id: int):
@@ -3254,10 +3260,10 @@ def delete_custom_reminder(request, org_id: int, reminder_id: int):
 @router.post('/orgs/{org_id}/agreements/{agreement_id}/renew')
 def renew_agreement_endpoint(request, org_id: int, agreement_id: int, payload: RenewAgreementIn):
     org = _get_org(request, org_id)
-    agreement = Agreement.objects.filter(pk=agreement_id, organization=org).first()
+    agreement = TasinAgreement.objects.filter(pk=agreement_id, organization=org).first()
     if not agreement:
         raise ApiError(404, 'Agreement not found')
-    return renew_agreement_service(agreement, payload.new_start_date, payload.new_end_date, payload.new_monthly_rent)
+    return renew_agreement_service(agreement, payload.new_start_date, payload.new_end_date, payload.new_monthly_rent, _resolve_actor(request, org))
 
 # ─── MODULE 10: BANK RECONCILIATION ──────────────────────────────────────────
 

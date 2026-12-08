@@ -1,4 +1,9 @@
 from decimal import Decimal
+from urllib.parse import quote
+from .audit import audit
+from .finance import FinanceError
+from .sms_alpha import normalize_number, local_number
+from ..models import TasinAgreement
 from datetime import date, datetime, timedelta
 from django.db import transaction
 from django.db.models import Sum, Count, Q
@@ -14,20 +19,11 @@ from ..models import (
 D = Decimal
 
 def get_or_create_company_profile(org: Organization):
+    # Nothing is invented: registration numbers and contact details stay blank until the company enters them.
     profile, _ = CompanyProfile.objects.get_or_create(
         organization=org,
-        defaults={
-            'company_name': 'TASIN ENTERPRISE',
-            'address': 'Level 8, Motijheel C/A, Dhaka-1000, Bangladesh',
-            'phone': '+880 1711-234567',
-            'email': 'info@tasinenterprise.com',
-            'website': 'https://tasinenterprise.com',
-            'bin': 'BIN-002918274-0101',
-            'tin': 'TIN-992817263541',
-            'currency': 'BDT',
-            'timezone': 'Asia/Dhaka',
-        }
-    )
+        defaults={'company_name': 'TASIN ENTERPRISE', 'address': '', 'phone': '', 'email': '', 'website': '', 'bin': '', 'tin': '', 'details': '',
+                  'currency': 'BDT', 'timezone': 'Asia/Dhaka'})
     return profile
 
 
@@ -581,79 +577,48 @@ def get_document_expiries_report(org: Organization, status_filter=None):
     }
 
 def get_account_ledger_report(org: Organization, account_id=None, start_date=None, end_date=None):
-    """
-    Module 14: Cash & Bank Ledger Report
-    Running balance calculation across transactions.
-    """
-    accounts = FinancialAccount.objects.filter(organization=org, is_active=True)
-    if account_id:
-        accounts = accounts.filter(pk=account_id)
-        
-    txns_qs = AccountTransaction.objects.filter(organization=org)
-    if start_date:
-        txns_qs = txns_qs.filter(date__gte=start_date)
-    if end_date:
-        txns_qs = txns_qs.filter(date__lte=end_date)
-        
-    txns = list(txns_qs.order_by('date', 'id'))
-    
-    total_debit = D(0)  # Income / Receipts
-    total_credit = D(0) # Expenses / Payouts
-    ledger_rows = []
-    
-    opening_balance = sum((a.opening_balance for a in accounts), D(0))
-    running_balance = opening_balance
-    
-    for t in txns:
-        if t.transaction_type == 'Income':
-            debit = t.amount
-            credit = D(0)
-            running_balance += debit
-            total_debit += debit
-        elif t.transaction_type == 'Expense':
-            debit = D(0)
-            credit = t.amount
-            running_balance -= credit
-            total_credit += credit
-        else: # Transfer
-            debit = D(0)
-            credit = D(0)
-            
-        ledger_rows.append({
-            'id': str(t.pk),
-            'transactionId': t.transaction_id,
-            'date': t.date.isoformat(),
-            'type': t.transaction_type,
-            'category': t.category,
-            'party': t.related_person or t.vehicle_reg or 'General',
-            'description': t.description,
-            'method': t.payment_method,
-            'reference': t.reference,
-            'debit': float(debit),
-            'credit': float(credit),
-            'runningBalance': float(running_balance),
-            'balance': float(running_balance)
-        })
-        
-    first_acc = accounts.first()
-    acc_info = {
-        'id': first_acc.pk if first_acc else 0,
-        'name': first_acc.name if first_acc else 'Combined Accounts',
-        'type': first_acc.account_type if first_acc else 'All',
-        'bank_name': first_acc.bank_name if first_acc else '',
-        'account_number': first_acc.account_number if first_acc else ''
-    }
+    """Cash & bank ledger with a running balance. Only movements through the selected account(s) count, so the closing balance
+    equals the account balance. A transfer is money out of one account and into another; across all accounts it nets to zero.
+    With a start date the opening balance carries everything before it."""
+    accounts = FinancialAccount.objects.filter(organization=org)
+    accounts = accounts.filter(pk=account_id) if account_id else accounts.filter(is_active=True)
+    accounts = list(accounts.order_by('pk'))
+    ids = {a.pk for a in accounts}
+    linked = AccountTransaction.objects.filter(organization=org).filter(Q(from_account_id__in=ids) | Q(to_account_id__in=ids))
 
+    def moved(t):
+        return (t.amount if t.to_account_id in ids else D(0)), (t.amount if t.from_account_id in ids else D(0))
+
+    opening_balance = sum((a.opening_balance for a in accounts), D(0))
+    if start_date:
+        for t in linked.filter(date__lt=start_date):
+            into, out = moved(t)
+            opening_balance += into - out
+        linked = linked.filter(date__gte=start_date)
+    if end_date:
+        linked = linked.filter(date__lte=end_date)
+
+    running_balance, total_debit, total_credit, ledger_rows = opening_balance, D(0), D(0), []
+    for t in linked.order_by('date', 'id'):
+        debit, credit = moved(t)
+        running_balance += debit - credit
+        total_debit += debit
+        total_credit += credit
+        ledger_rows.append({
+            'id': str(t.pk), 'transactionId': t.transaction_id, 'date': t.date.isoformat(), 'type': t.transaction_type, 'category': t.category,
+            'party': t.related_person or t.vehicle_reg or 'General', 'description': t.description, 'method': t.payment_method, 'reference': t.reference,
+            'debit': float(debit), 'credit': float(credit), 'runningBalance': float(running_balance), 'balance': float(running_balance)})
+
+    one = accounts[0] if account_id and accounts else None
+    unlinked = AccountTransaction.objects.filter(organization=org, from_account=None, to_account=None).count()
     return {
-        'account': acc_info,
-        'opening_balance': float(opening_balance),
-        'openingBalance': float(opening_balance),
-        'closing_balance': float(running_balance),
-        'closingBalance': float(running_balance),
-        'total_inflow': float(total_debit),
-        'totalDebit': float(total_debit),
-        'total_outflow': float(total_credit),
-        'totalCredit': float(total_credit),
+        'account': {'id': one.pk if one else 0, 'name': one.name if one else 'All accounts', 'type': one.account_type if one else 'All',
+                    'bank_name': one.bank_name if one else '', 'account_number': one.account_number if one else ''},
+        'opening_balance': float(opening_balance), 'openingBalance': float(opening_balance),
+        'closing_balance': float(running_balance), 'closingBalance': float(running_balance),
+        'total_inflow': float(total_debit), 'totalDebit': float(total_debit),
+        'total_outflow': float(total_credit), 'totalCredit': float(total_credit),
+        'transactionsWithoutAccount': unlinked,
         'transactions': ledger_rows
     }
 
@@ -751,9 +716,9 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
     rows = []
     for d in drivers:
         daily_records = []
-        counts = {'Present': 0, 'Absent': 0, 'On Duty': 0, 'Leave': 0}
+        counts = {'Present': 0, 'Absent': 0, 'On Duty': 0, 'Leave': 0, 'Not recorded': 0}
         for day in range(1, num_days + 1):
-            rec = att_map.get((d.id, day), {'status': 'Present', 'notes': '', 'duty_id': None})
+            rec = att_map.get((d.id, day), {'status': 'Not recorded', 'notes': '', 'duty_id': None})
             counts[rec['status']] = counts.get(rec['status'], 0) + 1
             daily_records.append({
                 'day': day,
@@ -779,43 +744,23 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
     }
 
 
-def dispatch_duty_trip_sheet(duty: Duty, channel: str = 'SMS'):
-    """
-    Module 06: SMS/WhatsApp Trip Sheet Dispatch
-    Dispatches trip details to driver with sandbox adapter.
-    """
-    driver_phone = duty.driver.phone if duty.driver else ''
-    if not driver_phone:
-        driver_phone = '+880 1700-000000'
-        
-    message = (
+def dispatch_duty_trip_sheet(duty: Duty, channel: str = 'SMS', notes: str = ''):
+    """Prepare a trip sheet for the driver and hand it to the operator's own WhatsApp / SMS app. The server does not claim to have
+    sent anything: the row is recorded as 'Queued' (prepared) because delivery happens outside this system."""
+    phone = normalize_number(duty.driver.phone if duty.driver else '')
+    if not phone:
+        raise FinanceError('no_driver_phone', 'The assigned driver has no valid mobile number. Add it to the driver first.')
+    message = notes.strip() or (
         f"TASIN ENTERPRISE TRIP SHEET #{duty.duty_id}\n"
         f"Date: {duty.date}\n"
         f"Client: {duty.client_name}\n"
         f"Vehicle: {duty.vehicle_reg}\n"
         f"Pickup: {duty.pickup_location} ({duty.start_time})\n"
         f"Destination: {duty.destination}\n"
-        f"Passenger Contact: {duty.customer_contact or 'N/A'}\n"
-        f"Rent: BDT {duty.total_amount}"
-    )
-    
-    # Sandbox Dispatch Provider
-    dispatch = TripDispatch.objects.create(
-        duty=duty,
-        driver_phone=driver_phone,
-        channel=channel,
-        dispatch_payload=message,
-        status='Sent',
-        provider_id=f'SANDBOX-{int(datetime.now().timestamp())}'
-    )
-    return {
-        'dispatch_id': dispatch.id,
-        'channel': channel,
-        'status': dispatch.status,
-        'driver_phone': driver_phone,
-        'provider_id': dispatch.provider_id,
-        'message_preview': message
-    }
+        f"Passenger Contact: {duty.customer_contact or 'N/A'}")
+    dispatch = TripDispatch.objects.create(duty=duty, driver_phone=local_number(phone), channel=channel, dispatch_payload=message, status='Queued', provider_id='')
+    link = f'https://wa.me/{phone}?text={quote(message)}' if channel == 'WhatsApp' else f'sms:+{phone}?body={quote(message)}'
+    return {'dispatch_id': dispatch.id, 'channel': channel, 'status': 'Prepared', 'driver_phone': dispatch.driver_phone, 'link': link, 'message_preview': message}
 
 
 def check_duplicate_expense(org: Organization, vehicle_reg: str, expense_date: date, amount: Decimal, category: str):
@@ -842,97 +787,59 @@ def check_duplicate_expense(org: Organization, vehicle_reg: str, expense_date: d
     return {'is_duplicate': False}
 
 
-def renew_agreement_service(agreement: Agreement, new_start_date: date, new_end_date: date, new_monthly_rent: Decimal):
-    """
-    Module 09: One-Click Agreement Renewal
-    Clones terms into a new version and marks the previous version superseded.
-    """
+def renew_agreement_service(agreement, new_start_date: date, new_end_date: date, new_monthly_rent: Decimal, user=None):
+    """Renewal keeps history: the old agreement is marked ended and a new draft is created that points back to it."""
+    if new_end_date < new_start_date:
+        raise FinanceError('invalid_dates', 'The end date cannot be before the start date')
+    if new_monthly_rent < 0:
+        raise FinanceError('invalid_amount', 'The monthly amount cannot be negative')
     with transaction.atomic():
-        # Archive previous active version
-        active_ver = agreement.versions.filter(status='active').first()
-        if active_ver:
-            active_ver.status = 'superseded'
-            active_ver.save()
-            new_ver_num = active_ver.number + 1
-        else:
-            new_ver_num = 1
-            
-        new_version = AgreementVersion.objects.create(
-            agreement=agreement,
-            number=new_ver_num,
-            start_date=new_start_date,
-            end_date=new_end_date,
-            monthly_rent=new_monthly_rent,
-            status='active'
-        )
-        agreement.start_date = new_start_date
-        agreement.end_date = new_end_date
-        agreement.save()
-        
-        return {
-            'agreement_id': agreement.id,
-            'new_version': new_ver_num,
-            'start_date': new_start_date.isoformat(),
-            'end_date': new_end_date.isoformat(),
-            'monthly_rent': float(new_monthly_rent),
-            'status': 'Renewed'
-        }
+        old = TasinAgreement.objects.select_for_update().get(pk=agreement.pk)
+        if TasinAgreement.objects.filter(renewed_from=old).exists():
+            raise FinanceError('already_renewed', 'This agreement was already renewed', status=409)
+        if new_start_date <= old.start_date:
+            raise FinanceError('invalid_dates', 'The renewal must start after the current agreement started')
+        new = TasinAgreement.objects.create(
+            organization=old.organization, agreement_type=old.agreement_type, party=old.party, vehicle=old.vehicle, title=old.title,
+            start_date=new_start_date, end_date=new_end_date, monthly_amount=new_monthly_rent, default_terms=old.default_terms,
+            custom_terms=old.custom_terms, status='draft', renewed_from=old, created_by=user if getattr(user, 'pk', None) else None)
+        old.status = 'ended'
+        old.save(update_fields=['status', 'updated_at'])
+        audit(old.organization, user, 'agreement.renew', 'tasin_agreement', new.pk, before={'agreement': old.pk, 'end': old.end_date},
+              after={'end': new_end_date, 'amount': new_monthly_rent})
+    return {'agreement_id': new.pk, 'renewed_from': old.pk, 'start_date': new.start_date.isoformat(), 'end_date': new.end_date.isoformat(),
+            'monthly_rent': float(new.monthly_amount), 'status': 'Renewed'}
 
 
-def reconcile_bank_statement(org: Organization, account_id: int, bank_rows: list):
-    """
-    Module 10: Bank Reconciliation Engine
-    Matches uploaded bank statement rows against AccountTransaction rows.
-    """
+def reconcile_bank_statement(org: Organization, account_id: int, bank_rows: list, window_days: int = 3):
+    """Match statement lines to this account's transactions: same account, same direction, same amount, date within the window.
+    Each system transaction is used at most once; a matching reference wins, then the nearest date. Read only."""
     account = FinancialAccount.objects.filter(organization=org, pk=account_id).first()
-    system_txns = list(AccountTransaction.objects.filter(organization=org).order_by('date'))
-    
-    matched = []
-    unmatched = []
-    total_bank_amount = D(0)
-    
+    if not account:
+        raise FinanceError('not_found', 'Account not found', status=404)
+    pool = list(AccountTransaction.objects.filter(organization=org).filter(Q(from_account=account) | Q(to_account=account)).order_by('date', 'id'))
+    used, matched, unmatched = set(), [], []
     for row in bank_rows:
-        row_date = row.get('date')
-        row_amount = D(str(row.get('amount', 0)))
-        row_desc = row.get('description', '')
-        row_ref = row.get('reference', '')
-        row_type = row.get('type', 'Credit') # Credit (Inflow) or Debit (Outflow)
-        total_bank_amount += row_amount
-        
-        # Match candidate
-        match_found = False
-        for st in system_txns:
-            if abs(st.amount - row_amount) < D('0.01'):
-                matched.append({
-                    'bank_row': row,
-                    'system_txn': {
-                        'id': st.transaction_id,
-                        'date': st.date.isoformat(),
-                        'amount': float(st.amount),
-                        'category': st.category,
-                        'party': st.related_person or st.vehicle_reg or 'General'
-                    },
-                    'status': 'MATCHED'
-                })
-                match_found = True
-                break
-                
-        if not match_found:
-            unmatched.append({
-                'bank_row': row,
-                'status': 'UNMATCHED',
-                'reason': 'No matching transaction found with identical amount'
-            })
-            
-    return {
-        'account_name': account.name if account else 'Account',
-        'total_rows_processed': len(bank_rows),
-        'matched_count': len(matched),
-        'unmatched_count': len(unmatched),
-        'matched': matched,
-        'unmatched': unmatched,
-        'difference_amount': float(sum((D(str(u['bank_row'].get('amount', 0))) for u in unmatched), D(0)))
-    }
+        try:
+            when = date.fromisoformat(str(row.get('date', '')).strip())
+        except ValueError:
+            raise FinanceError('invalid_dates', f"Statement date '{row.get('date')}' must be YYYY-MM-DD")
+        amount = D(str(row.get('amount', 0)))
+        credit = row.get('type', 'Credit') == 'Credit'
+        ref = (row.get('reference') or '').strip().lower()
+        candidates = [t for t in pool if t.pk not in used and t.amount == amount and abs((t.date - when).days) <= window_days
+                      and (t.to_account_id if credit else t.from_account_id) == account.pk]
+        candidates.sort(key=lambda t: (not (ref and t.reference.strip().lower() == ref), abs((t.date - when).days), t.pk))
+        if candidates:
+            t = candidates[0]
+            used.add(t.pk)
+            matched.append({'bank_row': row, 'status': 'MATCHED', 'system_txn': {'id': t.transaction_id, 'date': t.date.isoformat(), 'amount': float(t.amount),
+                            'category': t.category, 'party': t.related_person or t.vehicle_reg or 'General'}})
+        else:
+            unmatched.append({'bank_row': row, 'status': 'UNMATCHED', 'reason': 'No unused transaction on this account with that amount, direction and date'})
+    return {'account_name': account.name, 'total_rows_processed': len(bank_rows), 'matched_count': len(matched), 'unmatched_count': len(unmatched),
+            'matched': matched, 'unmatched': unmatched,
+            'difference_amount': float(sum((D(str(u['bank_row'].get('amount', 0))) for u in unmatched), D(0)))}
 
 
 def build_custom_report(org: Organization, module: str, fields: list, start_date=None, end_date=None, status_filter=None):
@@ -940,7 +847,7 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
     Module 13: Ad-hoc Custom Report Builder (Safe Allowlisted Fields)
     """
     result_rows = []
-    allowed_modules = ['vehicles', 'duties', 'invoices', 'expenses', 'maintenance', 'drivers', 'owners', 'clients']
+    allowed_modules = ['vehicles', 'duties', 'invoices', 'expenses', 'maintenance', 'drivers', 'owners', 'clients', 'parties']
     if module not in allowed_modules:
         return {'error': f'Module {module} not permitted', 'rows': []}
         
@@ -1006,9 +913,49 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
             }
             result_rows.append({k: row.get(k, '') for k in fields} if fields else row)
 
+    elif module == 'invoices':
+        qs = TasinInvoice.objects.filter(organization=org)
+        if start_date:
+            qs = qs.filter(issue_date__gte=start_date)
+        if end_date:
+            qs = qs.filter(issue_date__lte=end_date)
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        for i in qs:
+            row = {'invoice_number': i.invoice_number, 'date': i.issue_date.isoformat(), 'due_date': i.due_date.isoformat(), 'client': i.client_name,
+                   'total_amount': float(i.total_amount), 'paid_amount': float(i.paid_amount), 'due_amount': float(i.remaining_due), 'status': i.status}
+            result_rows.append({k: row.get(k, '') for k in fields} if fields else row)
+
+    elif module == 'maintenance':
+        qs = MaintenanceRecord.objects.filter(organization=org)
+        if start_date:
+            qs = qs.filter(date__gte=start_date)
+        if end_date:
+            qs = qs.filter(date__lte=end_date)
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        for m in qs:
+            row = {'maintenance_id': m.maintenance_id, 'date': m.date.isoformat(), 'vehicle': m.vehicle_reg, 'garage': m.garage_name,
+                   'type': m.maintenance_type, 'total_cost': float(m.total_cost), 'status': m.status}
+            result_rows.append({k: row.get(k, '') for k in fields} if fields else row)
+
+    else:                                   # drivers, owners, clients, parties (all three)
+        kinds = {'drivers': ['driver'], 'owners': ['owner'], 'clients': ['customer'], 'parties': ['owner', 'driver', 'customer']}[module]
+        qs = Party.objects.filter(organization=org, kind__in=kinds).select_related('detail').order_by('kind', 'name')
+        if status_filter:
+            qs = qs.filter(detail__status=status_filter)
+        for p in qs:
+            det = getattr(p, 'detail', None)
+            row = {'id': p.pk, 'name': p.name, 'type': 'client' if p.kind == 'customer' else p.kind, 'phone': p.phone,
+                   'status': det.status if det else 'Active'}
+            result_rows.append({k: row.get(k, '') for k in fields} if fields else row)
+
+    money_key = {'duties': 'total', 'invoices': 'total_amount', 'expenses': 'amount', 'maintenance': 'total_cost'}.get(module)
     return {
         'module': module,
         'count': len(result_rows),
+        'total_count': len(result_rows),
+        'aggregations': {'total_amount': sum(r.get(money_key, 0) or 0 for r in result_rows) if money_key else 0},
         'fields': fields if fields else (list(result_rows[0].keys()) if result_rows else []),
         'rows': result_rows
     }
