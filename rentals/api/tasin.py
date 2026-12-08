@@ -759,6 +759,9 @@ def update_vehicle(request, org_id: int, vehicle_id: int, payload: VehicleInCust
     if 'year' in sent and payload.year: det.year = payload.year
     if 'category' in sent: det.category = payload.category
     if 'color' in sent: det.color = payload.color
+    if 'chassis_no' in sent: det.chassis_no = payload.chassis_no.strip()
+    if 'engine_no' in sent: det.engine_no = payload.engine_no.strip()
+    if 'registration_date' in sent and payload.registration_date: det.registration_date = payload.registration_date
     if 'status' in sent: det.status = payload.status
     if 'monthly_rent' in sent: det.monthly_rent = payload.monthly_rent
     if 'agreement_start' in sent or 'agreement_end' in sent:
@@ -906,6 +909,8 @@ def update_driver(request, org_id: int, driver_id: int, payload: DriverIn):
     org = _get_org(request, org_id)
     d = Party.objects.filter(pk=driver_id, organization=org, kind=Party.Kind.DRIVER).first()
     if not d: raise ApiError(404, 'Driver not found')
+    if payload.monthly_salary < 0 or payload.daily_allowance < 0:
+        raise fin.FinanceError('invalid_amount', 'Salary and allowance cannot be negative')
     sent = payload.model_fields_set   # only fields the client sent are changed; unsent fields keep their saved values
     d.name = payload.name.strip()
     d.phone = payload.phone.strip()

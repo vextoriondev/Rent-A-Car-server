@@ -164,3 +164,13 @@ class DueAndCashTests(Base):
             AccountTransaction.objects.create(organization=self.org, transaction_id=f'T{i}', date=TODAY, transaction_type=kind, category=category, amount=amount)
         self.assertEqual(cash_totals(AccountTransaction.objects.filter(organization=self.org)), (0, 0))
         self.assertEqual(accrual_summary(self.org)['operatingExpenses'], 0)
+
+
+class FormFieldTests(Base):
+    def test_vehicle_edit_saves_identity_fields(self):
+        from rentals.models import Vehicle
+        v = Vehicle.objects.filter(organization=self.org).first()
+        r = self.c.put(f'/api/v1/orgs/{self.org.pk}/tasin-vehicles/{v.pk}', data=json.dumps({'registration': v.registration, 'chassis_no': 'CH1', 'engine_no': 'EN1', 'color': 'Red'}), content_type='application/json')
+        self.assertEqual(r.status_code, 200, r.content)
+        v.detail.refresh_from_db()
+        self.assertEqual((v.detail.chassis_no, v.detail.engine_no, v.detail.color), ('CH1', 'EN1', 'Red'))
