@@ -30,7 +30,6 @@ from ..services.tasin import (
     get_driver_attendance_register, dispatch_duty_trip_sheet,
     check_duplicate_expense, renew_agreement_service,
     reconcile_bank_statement, build_custom_report,
-    generate_organization_backup
 )
 from ..services import finance as fin
 from ..services import sms_alpha, finnotify, fin_events
@@ -3324,8 +3323,15 @@ def custom_report_builder_endpoint(request, org_id: int, payload: CustomReportIn
 
 @router.get('/orgs/{org_id}/backup/download')
 def download_database_backup(request, org_id: int):
+    import json
     org = _get_org(request, org_id)
-    backup_json = generate_organization_backup(org)
+    from ..services.backup import export_organization
+    # a full copy of the business data: Super Admin only
+    if not is_super_admin(_resolve_actor(request, org), org):
+        raise fin.FinanceError('forbidden', 'Only a Super Admin may download a backup', status=403)
+    data = export_organization(org)
+    audit(org, _resolve_actor(request, org), 'backup.download', 'organization', org.pk, after={'records': data['recordCount']})
+    backup_json = json.dumps(data)
     from django.http import HttpResponse
     resp = HttpResponse(backup_json, content_type='application/json')
     filename = f"tasin_backup_{org.pk}_{date.today().isoformat()}.json"

@@ -174,3 +174,15 @@ class FormFieldTests(Base):
         self.assertEqual(r.status_code, 200, r.content)
         v.detail.refresh_from_db()
         self.assertEqual((v.detail.chassis_no, v.detail.engine_no, v.detail.color), ('CH1', 'EN1', 'Red'))
+
+
+class BackupTests(Base):
+    def test_only_a_super_admin_gets_a_complete_backup_without_passwords(self):
+        from rentals.models import Membership
+        url = f'/api/v1/orgs/{self.org.pk}/backup/download'
+        self.assertEqual(self.c.get(url).status_code, 403)
+        Membership.objects.filter(user_id=self.c.session['_auth_user_id']).update(is_super_admin=True)
+        data = self.c.get(url).json()
+        self.assertEqual((data['format'], len(data['records'])), ('tasin-org-backup/1', data['recordCount']))
+        self.assertTrue(data['counts']['rentals.party'] >= 1 and data['counts']['rentals.vehicle'] >= 1)
+        self.assertTrue(all(r['fields']['password'].startswith('!') for r in data['records'] if r['model'] == 'auth.user'))

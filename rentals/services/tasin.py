@@ -1001,24 +1001,3 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
         'fields': fields if fields else (list(result_rows[0].keys()) if result_rows else []),
         'rows': result_rows
     }
-
-
-def generate_organization_backup(org: Organization):
-    """
-    Module 15: Safe Database Backup Generator
-    Serializes organization records to secure JSON dump.
-    """
-    import json
-    data = {
-        'organization': org.name,
-        'generated_at': datetime.now().isoformat(),
-        'vehicles': list(Vehicle.objects.filter(organization=org).values('id', 'registration', 'model_name')),
-        'parties': list(Party.objects.filter(organization=org).values('id', 'name', 'phone', 'kind')),
-        'duties_count': Duty.objects.filter(organization=org).count(),
-        'invoices_count': TasinInvoice.objects.filter(organization=org).count(),
-        'transactions_count': AccountTransaction.objects.filter(organization=org).count(),
-        'accounts': list(FinancialAccount.objects.filter(organization=org).values('id', 'name', 'account_type', 'current_balance')),
-    }
-    return json.dumps(data, indent=2, default=str)
-
-
