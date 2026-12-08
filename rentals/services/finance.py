@@ -205,7 +205,7 @@ def _post_account_txn(org, user, on_date, kind, category, person, amount, method
 def _entry_dict(e):
     return {'id': e.pk, 'date': e.date.isoformat(), 'account': e.account, 'type': e.entry_type, 'delta': S(e.delta),
             'period': e.period, 'vehicle': e.vehicle.registration if e.vehicle_id else '', 'method': e.payment_method,
-            'reference': e.reference, 'description': e.description, 'reversed': hasattr(e, 'reversed_by') or e.entry_type == T.REVERSAL}
+            'reference': e.reference, 'description': e.description, 'source': e.source_type, 'reversed': hasattr(e, 'reversed_by') or e.entry_type == T.REVERSAL}
 
 
 # ─── opening balances (all three party kinds) ──────────────────────────────
@@ -1009,6 +1009,24 @@ def owner_charge(org, owner_id, user, amount, on_date, description, vehicle=None
             audit(org, user, 'owner.charge', 'party', owner.pk, after={'amount': amount, 'description': description})
             fin_events.owner_charge(org, entry, user)
     return entry, not created
+
+
+def reverse_owner_charge(org, owner_id, entry_id, user, reason):
+    """Undo an additional owner charge. Refused when it has already been paid out."""
+    if not (reason or '').strip():
+        raise FinanceError('reason_required', 'A reason is required')
+    with transaction.atomic():
+        owner = lock_party(org, owner_id, 'owner')
+        e = E.objects.filter(pk=entry_id, organization=org, party=owner, source_type='owner_charge').exclude(entry_type=T.REVERSAL).first()
+        if not e:
+            raise FinanceError('not_found', 'Charge not found', status=404)
+        if E.objects.filter(reverses=e).exists():
+            raise FinanceError('already_reversed', 'Already reversed', status=409)
+        if balance(owner, A.OWNER_PAYABLE) - e.delta < 0:
+            raise FinanceError('already_settled', 'This charge was already paid; reverse the owner payment first', status=409)
+        rev = reverse_entry(org, e, user, reason)
+        audit(org, user, 'owner.charge.reverse', 'party', owner.pk, reason=reason)
+    return rev
 
 
 DRIVER_EARNING_KINDS = {'bonus': 'Bonus', 'food_allowance': 'Food allowance', 'overtime': 'Overtime', 'other_allowance': 'Other allowance'}

@@ -33,7 +33,7 @@ RULES = [
     (r'^(tasin-agreements|documents-all)(/|$)', 'agreements'),
     (r'^(garages/\d+/(statement|payments)|garage-payments/\d+/reverse)$', 'maintenance'),
     (r'^finance-settings$', 'settings'),
-    (r'^owners/\d+/charges$', 'owners'),
+    (r'^owners/\d+/charges(/\d+/reverse)?$', 'owners'),
     (r'^ledger-entries/\d+/reverse$', 'drivers'),
     (r'^expense-summary$', 'expenses'),
     (r'^dashboard(/|$)', 'dashboard'),

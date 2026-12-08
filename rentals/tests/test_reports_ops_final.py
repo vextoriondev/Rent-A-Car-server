@@ -209,3 +209,17 @@ class AccountValidationTests(Base):
         self.assertEqual(self.post('tasin-accounts', body).status_code, 422)
         self.assertEqual(self.post('tasin-accounts', {**body, 'opening_balance': 0}).status_code, 200)
         self.assertEqual(self.post('tasin-accounts', {**body, 'opening_balance': 0}).status_code, 409)
+
+
+class OwnerChargeReversalTests(Base):
+    def test_a_charge_can_be_added_and_reversed_once(self):
+        from rentals.models import Party, Membership
+        from rentals.services import finance as fin
+        owner = Party.objects.create(organization=self.org, kind=Party.Kind.OWNER, name='Rahim', phone='01700000002')
+        r = self.post(f'owners/{owner.pk}/charges', {'amount': 500, 'date': str(TODAY), 'description': 'Parking'})
+        self.assertEqual(r.status_code, 200, r.content)
+        Membership.objects.filter(user_id=self.c.session['_auth_user_id']).update(is_super_admin=True)
+        url = f"owners/{owner.pk}/charges/{r.json()['entryId']}/reverse"
+        self.assertEqual(self.post(url, {'reason': 'wrong'}).status_code, 200)
+        self.assertEqual(self.post(url, {'reason': 'wrong'}).status_code, 409)
+        self.assertEqual(fin.balance(owner, fin.A.OWNER_PAYABLE), 0)

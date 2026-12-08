@@ -719,6 +719,13 @@ def owner_charge(request, org_id: int, owner_id: int, payload: OwnerChargeIn, id
     return {'success': True, 'replayed': replayed, 'entryId': e.pk}
 
 
+@router.post('/orgs/{org_id}/owners/{owner_id}/charges/{entry_id}/reverse')
+def owner_charge_reverse(request, org_id: int, owner_id: int, entry_id: int, payload: ReverseIn):
+    org, user = _ctx(request, org_id, 'owners', 'approve')
+    rev = fin.reverse_owner_charge(org, owner_id, entry_id, user, payload.reason)
+    return {'success': True, 'reversalId': rev.pk}
+
+
 @router.post('/orgs/{org_id}/ledger-entries/{entry_id}/reverse')
 def reverse_issue(request, org_id: int, entry_id: int, payload: ReverseIn):
     org, user = _ctx(request, org_id, 'drivers', 'approve')
