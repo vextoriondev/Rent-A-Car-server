@@ -44,6 +44,17 @@ ROLES = {
     'STAFF': 'staff',
 }
 
+PERMISSION_ACTIONS = ('view', 'create', 'edit', 'delete', 'export', 'approve')
+# Every role a user-management screen may assign. Legacy staff roles are kept so existing memberships can still be saved.
+ASSIGNABLE_ROLES = set(ROLES.values()) | {'operations', 'viewer', 'mechanic'}
+
+
+def normalize_role(raw: str) -> str:
+    """One spelling per role, so a guard on 'super_admin' also catches 'superadmin', 'Super Admin', 'SUPER-ADMIN'."""
+    role = (raw or '').strip().lower().replace('-', '_').replace(' ', '_')
+    return 'super_admin' if role.replace('_', '') == 'superadmin' else role
+
+
 # ─── DEFAULT BASELINE PERMISSION MAPS FOR NEW USERS ───────────────────────────
 
 DEFAULT_ROLE_MODULE_ACTIONS: Dict[str, Dict[str, Dict[str, bool]]] = {

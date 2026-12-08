@@ -1,7 +1,7 @@
 """Security regression tests for the Tasin routers: authentication, organization isolation, RBAC, identity spoofing."""
 import re
 from django.contrib.auth import get_user_model
-from django.test import TestCase, Client
+from django.test import TestCase, Client, override_settings
 from rentals.api import tasin, finance
 from rentals.api.tasin_auth import required_permission, ORG_PATH
 from rentals.models import Organization, Branch, Membership, Party, AccessRequest
@@ -203,6 +203,7 @@ class IdentitySpoofingTests(SecurityBase):
         self.assertEqual(self.viewer_client.get(f'/api/v1/orgs/{self.org.pk}/rbac/permissions?user_id={self.admin.pk}').status_code, 403)
         self.assertEqual(self.viewer_client.get(f'/api/v1/orgs/{self.org.pk}/tasin-settings/users/{self.admin.pk}/permissions').status_code, 403)
 
+    @override_settings(ALLOW_PUBLIC_REGISTRATION=True)
     def test_reserved_super_admin_usernames_cannot_be_registered(self):
         c = Client()
         for name in ('admin', 'SuperAdmin', 'sa_tasin_1'):

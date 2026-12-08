@@ -2,6 +2,8 @@ import re
 from decimal import Decimal
 from datetime import date, datetime
 from typing import Literal, Optional, List, Dict, Any
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Sum, Q, ProtectedError
@@ -38,7 +40,7 @@ from .tasin_auth import tasin_auth
 from ..services import garage as garage_svc
 from ..rbac import (
     get_user_permissions_payload, get_user_role, check_permission,
-    is_super_admin, is_main_admin, can_admin_grant_permission,
+    is_super_admin, is_main_admin, can_admin_grant_permission, normalize_role, ASSIGNABLE_ROLES, PERMISSION_ACTIONS,
     can_admin_manage_target_user, get_user_module_permissions_map,
     MODULE_REGISTRY, ALL_MODULE_KEYS, DEFAULT_ROLE_MODULE_ACTIONS
 )
@@ -2364,6 +2366,43 @@ def list_system_users(request, org_id: int):
     # Only members of THIS organization are listed: users of other tenants must never appear here (their ids would 404 on the permissions endpoint anyway)
     return users_list
 
+def _checked_role(raw, actor, org):
+    role = normalize_role(raw)
+    if role not in ASSIGNABLE_ROLES:
+        raise ApiError(422, f"Unknown role '{raw}'")
+    if role == 'super_admin' and not is_super_admin(actor, org):
+        raise ApiError(403, 'Only Super Admin can grant Super Admin role')
+    return role
+
+
+def _require_delegable(actor, org, matrix):
+    """Nobody hands out an action they do not hold. `matrix` is {module: {action: bool}}. Super Admin holds everything."""
+    if is_super_admin(actor, org):
+        return
+    for module, actions in matrix.items():
+        for action, wanted in actions.items():
+            if wanted and not can_admin_grant_permission(actor, org, module, action):
+                raise ApiError(403, f"Delegation restriction: cannot grant '{action}' on '{module}' as you do not possess this authority")
+
+
+def _matrix_from(items):
+    """Request payload ({module: ModuleActionItemIn}) -> full matrix over every module."""
+    return {mod: {a: bool(getattr(items.get(mod), f'can_{a}', False)) for a in PERMISSION_ACTIONS} for mod in ALL_MODULE_KEYS}
+
+
+def _store_matrix(org, user, matrix):
+    for mod, actions in matrix.items():
+        UserModulePermission.objects.update_or_create(organization=org, user=user, module=mod,
+                                                      defaults={f'can_{a}': bool(actions.get(a)) for a in PERMISSION_ACTIONS})
+
+
+def _check_password(password, user=None):
+    try:
+        validate_password(password, user)
+    except ValidationError as e:
+        raise ApiError(422, ' '.join(e.messages))
+
+
 @router.post('/orgs/{org_id}/tasin-settings/users')
 def create_system_user(request, org_id: int, payload: UserCreateIn):
     org = _get_org(request, org_id)
@@ -2373,13 +2412,25 @@ def create_system_user(request, org_id: int, payload: UserCreateIn):
     if not is_super_admin(actor, org) and not is_main_admin(actor, org):
         raise ApiError(403, 'Permission denied: only Super Admin or Main Admin can add users')
 
-    # Main Admin cannot create super_admin
-    if payload.role == 'super_admin' and not is_super_admin(actor, org):
-        raise ApiError(403, 'Only Super Admin can create another Super Admin')
-
+    role = _checked_role(payload.role, actor, org)
     User = get_user_model()
     if User.objects.filter(username=payload.username.strip()).exists():
         raise ApiError(409, f"User with username '{payload.username}' already exists")
+    _check_password(payload.password, User(username=payload.username.strip(), email=payload.email.strip()))
+
+    # The permissions this account will really get, whichever way they were described
+    base = DEFAULT_ROLE_MODULE_ACTIONS.get(role, DEFAULT_ROLE_MODULE_ACTIONS['staff'])
+    writer = role in ['super_admin', 'admin', 'accountant', 'operations_manager']
+    senior = role in ['super_admin', 'admin']
+    if payload.module_permissions:
+        matrix = _matrix_from(payload.module_permissions)
+    elif payload.initial_modules is not None:
+        matrix = {mod: {'view': True, 'create': writer, 'edit': writer, 'delete': senior, 'export': True, 'approve': senior}
+                  for mod in payload.initial_modules if mod in ALL_MODULE_KEYS}
+    else:
+        matrix = {mod: acts for mod, acts in base.items() if acts.get('view')}
+    if role != 'super_admin':
+        _require_delegable(actor, org, matrix)
 
     with transaction.atomic():
         user = User.objects.create_user(
@@ -2397,10 +2448,10 @@ def create_system_user(request, org_id: int, payload: UserCreateIn):
         Membership.objects.create(
             organization=org,
             user=user,
-            role='admin' if payload.role == 'super_admin' else payload.role,
-            is_super_admin=(payload.role == 'super_admin')
+            role='admin' if role == 'super_admin' else role,
+            is_super_admin=(role == 'super_admin')
         )
-        if payload.role == 'super_admin':
+        if role == 'super_admin':
             from ..services.audit import audit as _audit
             _audit(org, actor, 'privilege.assign', 'user', user.pk, after={'role': 'super_admin', 'username': user.username})
 
@@ -2413,79 +2464,13 @@ def create_system_user(request, org_id: int, payload: UserCreateIn):
                 'department': payload.department or 'Operations',
                 'employee_id': payload.employee_id or f"EMP-{user.pk:04d}",
                 'status': payload.status or 'Active',
-                'is_main_admin': bool(payload.is_main_admin or payload.role == 'admin'),
-                'can_manage_users': bool(payload.is_main_admin or payload.role in ['admin', 'super_admin']),
-                'can_approve_requests': bool(payload.is_main_admin or payload.role in ['admin', 'super_admin']),
+                'is_main_admin': bool(payload.is_main_admin or role == 'admin'),
+                'can_manage_users': bool(payload.is_main_admin or senior),
+                'can_approve_requests': bool(payload.is_main_admin or senior),
             }
         )
 
-        # Module Permissions Assignment
-        # 1. Priority: Full Granular Module Permissions Matrix across all 15 modules
-        if payload.module_permissions:
-            for mod in ALL_MODULE_KEYS:
-                acts = payload.module_permissions.get(mod)
-                v = acts.can_view if acts else False
-                c = acts.can_create if acts else False
-                e = acts.can_edit if acts else False
-                d = acts.can_delete if acts else False
-                exp = acts.can_export if acts else False
-                appr = acts.can_approve if acts else False
-
-                if v and is_main_admin(actor, org) and not is_super_admin(actor, org):
-                    for act_name, is_set in [
-                        ('view', v), ('create', c), ('edit', e), ('delete', d), ('export', exp), ('approve', appr)
-                    ]:
-                        if is_set and not can_admin_grant_permission(actor, org, mod, act_name):
-                            raise ApiError(403, f"Main Admin delegation restriction: cannot grant '{act_name}' on '{mod}' as you do not possess this authority")
-
-                UserModulePermission.objects.update_or_create(
-                    organization=org,
-                    user=user,
-                    module=mod,
-                    defaults={
-                        'can_view': v,
-                        'can_create': c,
-                        'can_edit': e,
-                        'can_delete': d,
-                        'can_export': exp,
-                        'can_approve': appr,
-                    }
-                )
-        elif payload.initial_modules is not None:
-            # Explicit list of module keys passed
-            for mod in payload.initial_modules:
-                if mod in ALL_MODULE_KEYS:
-                    UserModulePermission.objects.update_or_create(
-                        organization=org,
-                        user=user,
-                        module=mod,
-                        defaults={
-                            'can_view': True,
-                            'can_create': payload.role in ['super_admin', 'admin', 'accountant', 'operations_manager'],
-                            'can_edit': payload.role in ['super_admin', 'admin', 'accountant', 'operations_manager'],
-                            'can_delete': payload.role in ['super_admin', 'admin'],
-                            'can_export': True,
-                            'can_approve': payload.role in ['super_admin', 'admin'],
-                        }
-                    )
-        else:
-            # Fallback to default role baseline only if neither was provided
-            base_map = DEFAULT_ROLE_MODULE_ACTIONS.get(payload.role, DEFAULT_ROLE_MODULE_ACTIONS['staff'])
-            for mod, acts in base_map.items():
-                if acts.get('view', False):
-                    UserModulePermission.objects.update_or_create(
-                        organization=org,
-                        user=user,
-                        module=mod,
-                        defaults={
-                            'can_view': acts.get('view', False),
-                            'can_create': acts.get('create', False),
-                            'can_edit': acts.get('edit', False),
-                            'can_delete': acts.get('delete', False),
-                            'can_export': acts.get('export', False),
-                            'can_approve': acts.get('approve', False),
-                        }
-                    )
+        _store_matrix(org, user, matrix)
 
         AuditEvent.objects.create(
             organization=org,
@@ -2493,7 +2478,7 @@ def create_system_user(request, org_id: int, payload: UserCreateIn):
             action='USER_CREATED',
             target_type='User',
             target_id=str(user.pk),
-            after={'username': user.username, 'role': payload.role, 'employee_id': profile.employee_id},
+            after={'username': user.username, 'role': role, 'employee_id': profile.employee_id},
             reason=f'User {user.username} created by {actor.username if actor else "system"}'
         )
 
@@ -2501,7 +2486,7 @@ def create_system_user(request, org_id: int, payload: UserCreateIn):
         'id': str(user.pk),
         'username': user.username,
         'name': user.get_full_name() or user.username,
-        'role': payload.role,
+        'role': role,
         'success': True
     }
 
@@ -2517,8 +2502,13 @@ def update_user_profile(request, org_id: int, user_id: int, payload: UserProfile
     if not can_admin_manage_target_user(actor, target_user, org):
         raise ApiError(403, 'Permission denied: you cannot modify this user account')
 
-    if payload.role == 'super_admin' and not is_super_admin(actor, org):
-        raise ApiError(403, 'Only Super Admin can grant Super Admin role')
+    role = _checked_role(payload.role, actor, org) if payload.role is not None else None
+    matrix = _matrix_from(payload.module_permissions) if payload.module_permissions is not None else None
+    if matrix is not None:
+        _require_delegable(actor, org, matrix)
+    elif role is not None and role != normalize_role(get_user_role(target_user, org)):
+        if not UserModulePermission.objects.filter(organization=org, user=target_user).exists():
+            _require_delegable(actor, org, DEFAULT_ROLE_MODULE_ACTIONS.get(role, DEFAULT_ROLE_MODULE_ACTIONS['staff']))
 
     with transaction.atomic():
         if payload.name is not None:
@@ -2531,12 +2521,12 @@ def update_user_profile(request, org_id: int, user_id: int, payload: UserProfile
             from ..services.audit import audit as _audit
             m = Membership.objects.filter(organization=org, user=target_user).first()
             was_super = bool(m and (m.is_super_admin or (m.role or '').lower() in ('super_admin', 'superadmin')))
-            want_super = payload.role == 'super_admin'
+            want_super = role == 'super_admin'
             if was_super and not want_super:
                 others = Membership.objects.filter(organization=org).filter(Q(is_super_admin=True) | Q(role__in=['super_admin', 'superadmin'])).exclude(user=target_user).count()
                 if others == 0 and not get_user_model().objects.filter(is_superuser=True, is_active=True).exclude(pk=target_user.pk).exists():
                     raise fin.FinanceError('last_super_admin', 'Cannot remove the last Super Admin', status=409)
-            new_role = 'admin' if want_super else payload.role
+            new_role = 'admin' if want_super else role
             if m:
                 m.role, m.is_super_admin = new_role, want_super
                 m.save()
@@ -2545,7 +2535,7 @@ def update_user_profile(request, org_id: int, user_id: int, payload: UserProfile
             if want_super and not was_super:
                 _audit(org, actor, 'privilege.assign', 'user', target_user.pk, after={'role': 'super_admin', 'username': target_user.username})
             elif was_super and not want_super:
-                _audit(org, actor, 'privilege.remove', 'user', target_user.pk, before={'role': 'super_admin'}, after={'role': payload.role})
+                _audit(org, actor, 'privilege.remove', 'user', target_user.pk, before={'role': 'super_admin'}, after={'role': role})
         target_user.save()
 
         profile, _ = UserProfile.objects.get_or_create(user=target_user, defaults={'organization': org})
@@ -2566,37 +2556,8 @@ def update_user_profile(request, org_id: int, user_id: int, payload: UserProfile
                 profile.is_main_admin = payload.is_main_admin
         profile.save()
 
-        # Update module permissions atomically if provided in edit profile payload
-        if payload.module_permissions is not None:
-            for mod in ALL_MODULE_KEYS:
-                acts = payload.module_permissions.get(mod)
-                v = acts.can_view if acts else False
-                c = acts.can_create if acts else False
-                e = acts.can_edit if acts else False
-                d = acts.can_delete if acts else False
-                exp = acts.can_export if acts else False
-                appr = acts.can_approve if acts else False
-
-                if v and is_main_admin(actor, org) and not is_super_admin(actor, org):
-                    for act_name, is_set in [
-                        ('view', v), ('create', c), ('edit', e), ('delete', d), ('export', exp), ('approve', appr)
-                    ]:
-                        if is_set and not can_admin_grant_permission(actor, org, mod, act_name):
-                            raise ApiError(403, f"Main Admin delegation restriction: cannot grant '{act_name}' on '{mod}' as you do not possess this authority")
-
-                UserModulePermission.objects.update_or_create(
-                    organization=org,
-                    user=target_user,
-                    module=mod,
-                    defaults={
-                        'can_view': v,
-                        'can_create': c,
-                        'can_edit': e,
-                        'can_delete': d,
-                        'can_export': exp,
-                        'can_approve': appr,
-                    }
-                )
+        if matrix is not None:
+            _store_matrix(org, target_user, matrix)
 
         AuditEvent.objects.create(
             organization=org,
@@ -2622,6 +2583,7 @@ def reset_user_password(request, org_id: int, user_id: int, payload: UserPasswor
     if not can_admin_manage_target_user(actor, target_user, org):
         raise ApiError(403, 'Permission denied: cannot reset password for this user')
 
+    _check_password(payload.new_password, target_user)
     target_user.set_password(payload.new_password)
     target_user.save()
 
@@ -2652,11 +2614,14 @@ def delete_system_user(request, org_id: int, user_id: int):
 
     with transaction.atomic():
         Membership.objects.filter(organization=org, user=target_user).delete()
-        target_user.is_active = False
-        target_user.save()
+        # the account itself is switched off only when no other organization still uses it
+        orphaned = not Membership.objects.filter(user=target_user).exists()
+        if orphaned:
+            target_user.is_active = False
+            target_user.save()
 
         profile = getattr(target_user, 'tasin_profile', None)
-        if profile:
+        if profile and orphaned:
             profile.status = 'Inactive'
             profile.save()
 
@@ -3011,17 +2976,16 @@ def approve_access_request(request, org_id: int, request_id: int, payload: Optio
             reviewer_name = req.reviewed_by.username if req.reviewed_by else 'another administrator'
             raise ApiError(400, f'Cannot approve request: request has already been processed with status {req.status} by {reviewer_name}')
 
-        # Delegation check for Main Admin (Super Admins bypass delegation checks)
-        if is_ma and not is_sa:
-            if not can_admin_grant_permission(actor, org, req.requested_module, 'view'):
-                raise ApiError(403, f"Main Admin delegation restriction: cannot approve access to '{req.requested_module}' because you do not have permission for this module")
-
         v = payload.can_view if payload and payload.can_view is not None else req.can_view
         c = payload.can_create if payload and payload.can_create is not None else req.can_create
         e = payload.can_edit if payload and payload.can_edit is not None else req.can_edit
         d = payload.can_delete if payload and payload.can_delete is not None else req.can_delete
         exp = payload.can_export if payload and payload.can_export is not None else req.can_export
         appr = payload.can_approve if payload and payload.can_approve is not None else req.can_approve
+
+        _require_delegable(actor, org, {req.requested_module: {'view': v, 'create': c, 'edit': e, 'delete': d, 'export': exp, 'approve': appr}})
+        if not is_sa and req.user_id == actor.pk:
+            raise ApiError(403, 'You cannot approve your own access request')
 
         UserModulePermission.objects.update_or_create(
             organization=org,
@@ -3162,7 +3126,9 @@ def get_my_permissions(request, org_id: int, user_id: Optional[int] = None):
     if user_id and user_id != actor.pk:
         if not (is_super_admin(actor, org) or is_main_admin(actor, org)):
             raise fin.FinanceError('forbidden', 'You can only view your own permissions', status=403)
-        target_user = get_user_model().objects.filter(pk=user_id).first()
+        target_user = get_user_model().objects.filter(pk=user_id, rentflow_memberships__organization=org).first()
+        if not target_user:
+            raise ApiError(404, 'User not found')
     return get_user_permissions_payload(target_user or actor, org)
 
 # ─── MODULE 04: DRIVER ATTENDANCE REGISTER ────────────────────────────────────
@@ -3206,7 +3172,9 @@ def dispatch_duty(request, org_id: int, duty_id: int, payload: DispatchIn):
 @router.get('/orgs/{org_id}/duties/{duty_id}/dispatches')
 def get_duty_dispatches(request, org_id: int, duty_id: int):
     org = _get_org(request, org_id)
-    qs = TripDispatch.objects.filter(duty_id=duty_id).order_by('-sent_at')
+    if not Duty.objects.filter(pk=duty_id, organization=org).exists():
+        raise ApiError(404, 'Duty not found')
+    qs = TripDispatch.objects.filter(duty_id=duty_id, duty__organization=org).order_by('-sent_at')
     return [{
         'id': str(d.pk),
         'channel': d.channel,

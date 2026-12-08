@@ -16,7 +16,10 @@ LIMIT_USER = 20
 
 
 def client_ip(request):
-    return request.META.get('REMOTE_ADDR', '') or 'unknown'
+    # Behind the Vercel/Railway proxies REMOTE_ADDR is shared by everyone. The first forwarded address is the caller; it can be
+    # forged by someone calling the backend directly, which is why the per-username limit below does not depend on it.
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
+    return (forwarded or request.META.get('REMOTE_ADDR', '') or 'unknown')[:64]
 
 
 def _keys(username, ip):

@@ -1,6 +1,9 @@
 import ipaddress
 import logging
+from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login as auth_login, logout as auth_logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
@@ -79,6 +82,7 @@ def logout_view(request):
 @router.post('/auth/register',auth=None)
 def register_view(request,payload:RegisterIn):
     require_csrf(request)
+    if not settings.ALLOW_PUBLIC_REGISTRATION:raise ApiError(403, 'Self-registration is closed. Ask your administrator for an account.')
     org_name=payload.organization_name.strip()
     username=payload.username.strip()
     if not org_name:raise ApiError(422, 'company_or_workspace_name_is_required')
@@ -88,6 +92,8 @@ def register_view(request,payload:RegisterIn):
     from ..rbac import RESERVED_SUPER_ADMIN_USERNAMES
     if username.lower() in RESERVED_SUPER_ADMIN_USERNAMES:raise ApiError(409, 'that_username_is_already_taken')  # these names carry Super Admin rights in rbac.is_super_admin
     if User.objects.filter(username__iexact=username).exists():raise ApiError(409, 'that_username_is_already_taken')
+    try:validate_password(payload.password,User(username=username,email=payload.email.strip()))
+    except ValidationError as e:raise ApiError(422,' '.join(e.messages))
     with transaction.atomic():
         user=User.objects.create_user(username=username,email=payload.email.strip(),password=payload.password)
         org=Organization.objects.create(name=org_name)

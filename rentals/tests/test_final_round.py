@@ -5,7 +5,7 @@ import json
 from datetime import date
 from decimal import Decimal as D
 from django.contrib.auth import get_user_model
-from django.test import TestCase, Client
+from django.test import TestCase, Client, override_settings
 from rentals.models import (Organization, Branch, Membership, Party, PartyDetail, Vehicle, VehicleDetail, Garage, GarageLedgerEntry, AccountTransaction,
                             MaintenanceRecord, PartyLedgerEntry, RentAccrual, SalaryPayment, AuditEvent, LoginThrottle, FinanceSettings)
 from rentals.services import finance as fin, garage as gsvc
@@ -341,6 +341,7 @@ class SuperAdminTests(TestCase):
         self.assertEqual(c.get(f'/api/v1/orgs/{self.org.pk}/tasin-owners').status_code, 200)
         self.assertEqual(c.get(f'/api/v1/orgs/{self.org2.pk}/tasin-settings/users').status_code, 403)
 
+    @override_settings(ALLOW_PUBLIC_REGISTRATION=True)
     def test_registration_cannot_create_privileged_user(self):
         c = Client()
         r = c.post('/api/v1/auth/register', data={'organization_name': 'N', 'username': 'newperson', 'email': 'a@b.co', 'password': 'longenough1'}, content_type='application/json')
