@@ -21,7 +21,7 @@ from .tasin_auth import authorize_org, tasin_auth
 router = Router(auth=tasin_auth)
 
 ROUTE_ENTITY = {'tasin-owners': 'owner', 'tasin-drivers': 'driver', 'tasin-clients': 'client', 'tasin-vehicles': 'vehicle',
-                'tasin-agreements': 'agreement', 'tasin-maintenance': 'maintenance', 'tasin-transactions': 'transaction'}
+                'tasin-agreements': 'agreement', 'tasin-maintenance': 'maintenance', 'tasin-transactions': 'transaction', 'expense-requests': 'expense_request'}
 
 
 def _org(org_id):

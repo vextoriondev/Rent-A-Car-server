@@ -1437,7 +1437,7 @@ def list_daily_expenses(request, org_id: int, date_val: str | None = None, categ
         qs = qs.filter(date=date_val)
     if category and category != 'All':
         qs = qs.filter(category=category)
-    qs = qs.exclude(category__startswith='Reversal')
+    qs = qs.exclude(category__startswith='Reversal').select_related('from_account')
     undone = set(AccountTransaction.objects.filter(organization=org, idempotency_key__startswith='expense-rev:').values_list('idempotency_key', flat=True))
     return [{
         'id': str(t.pk),
@@ -1449,6 +1449,7 @@ def list_daily_expenses(request, org_id: int, date_val: str | None = None, categ
         'title': t.description or t.category,
         'amount': float(t.amount),
         'paymentMethod': t.payment_method,
+        'account': t.from_account.name if t.from_account_id else '',
         'paidTo': t.related_person,
         'reference': t.reference,
         'vehicleReg': t.vehicle_reg
@@ -1513,6 +1514,50 @@ def reverse_daily_expense(request, org_id: int, expense_id: int, payload: Reason
                               f'Reversal of {t.transaction_id}: {reason}', t.vehicle_reg, 'expense_reversal', key, account=t.from_account)
         audit(org, actor, 'expense.reverse', 'transaction', t.pk, reason=reason)
     return {'id': str(t.pk), 'success': True}
+
+class ExpenseAdjustIn(ExpenseInCustom):
+    reason: str
+
+
+@router.post('/orgs/{org_id}/tasin-expenses/{expense_id}/adjust')
+def adjust_daily_expense(request, org_id: int, expense_id: int, payload: ExpenseAdjustIn):
+    """Correct a posted daily expense without rewriting history: the original is reversed (money returns to its account) and the corrected
+    expense is posted as a new entry, both inside one transaction. The original is therefore never counted twice."""
+    org = _get_org(request, org_id)
+    actor = _resolve_actor(request, org)
+    reason = payload.reason.strip()
+    if not reason:
+        raise fin.FinanceError('reason_required', 'A reason is required')
+    fin.money(payload.amount, field='Expense amount')
+    if not payload.category.strip():
+        raise fin.FinanceError('category_required', 'Expense category is required')
+    if payload.vehicle_reg and not Vehicle.objects.filter(organization=org, registration=payload.vehicle_reg.strip()).exists():
+        raise fin.FinanceError('vehicle_not_found', 'Related vehicle was not found')
+    with transaction.atomic():
+        t = AccountTransaction.objects.select_for_update().filter(pk=expense_id, organization=org, transaction_type='Expense').first()
+        if not t or not t.transaction_id.startswith('EXP-'):
+            raise ApiError(404, 'Expense not found. Salary, owner and garage payments are corrected from their own screens.')
+        rev_key = f'expense-rev:{t.pk}'
+        if AccountTransaction.objects.filter(organization=org, idempotency_key=rev_key).exists():
+            raise fin.FinanceError('already_reversed', 'This expense was already reversed or corrected', status=409)
+        if payload.reference and payload.reference.strip() and payload.reference.strip() != t.reference:
+            dup = AccountTransaction.objects.filter(organization=org, reference=payload.reference.strip()).first()
+            if dup:
+                raise ApiError(409, f"Transaction with reference '{payload.reference}' already exists ({dup.transaction_id})")
+        fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
+                              f'Reversal of {t.transaction_id}: corrected - {reason}', t.vehicle_reg, 'expense_reversal', rev_key, account=t.from_account)
+        acct = (FinancialAccount.objects.select_for_update().filter(organization=org, name=payload.account_name, is_active=True).first()
+                or t.from_account or fin.resolve_account(org, payload.payment_method))
+        new = AccountTransaction.objects.create(
+            organization=org, transaction_id=fin.new_txn_id('EXP'), idempotency_key=f'expense-adj:{t.pk}', date=payload.date, transaction_type='Expense',
+            category=payload.category, related_person=payload.paid_to, vehicle_reg=payload.vehicle_reg, amount=payload.amount, payment_method=payload.payment_method,
+            reference=payload.reference, description=f'{payload.title}: {payload.note}', from_account=acct, created_by=actor if getattr(actor, 'pk', None) else None)
+        if acct is not None:
+            fin.move_balance(acct, -payload.amount)
+        fin_events.daily_expense(org, new, payload.title, actor)
+        audit(org, actor, 'expense.adjust', 'transaction', t.pk, before={'amount': t.amount, 'category': t.category, 'date': str(t.date)},
+              after={'amount': payload.amount, 'category': payload.category, 'date': str(payload.date), 'replacement': new.transaction_id}, reason=reason)
+    return {'id': str(new.pk), 'expenseId': new.transaction_id, 'replaces': t.transaction_id, 'amount': float(new.amount), 'success': True}
 
 # ─── MODULE 08: MAINTENANCE & GARAGE MANAGEMENT ───────────────────────────────
 

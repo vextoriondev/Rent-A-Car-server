@@ -42,7 +42,7 @@ RULES = [
     (r'^(tasin-drivers|driver-attendance)(/|$)', 'drivers'),
     (r'^(tasin-clients|tasin-invoices)(/|$)', 'clients'),
     (r'^(tasin-duties|duties)(/|$)', 'duties'),
-    (r'^tasin-expenses(/|$)', 'expenses'),
+    (r'^(tasin-expenses|expense-requests)(/|$)', 'expenses'),
     (r'^(tasin-garages|tasin-maintenance|spare-parts)(/|$)', 'maintenance'),
     (r'^(tasin-accounts|tasin-transactions|bank-reconciliation)(/|$)', 'accounts'),
     (r'^(tasin-due-collection|due-followups)(/|$)', 'due_collection'),
@@ -72,7 +72,9 @@ def required_permission(method: str, rest: str):
         action = 'view'                                   # read-only POSTs
     elif rest.endswith('/status'):
         action = 'edit'
-    elif rest.startswith(('tasin-invoices', 'tasin-expenses')) and rest.endswith(('/void', '/reverse')):
+    elif rest.startswith('expense-requests') and rest.endswith(('/approve', '/reject', '/pay', '/reverse', '/adjust')):
+        action = 'approve'                                # deciding, paying and correcting money needs more than data entry
+    elif rest.startswith(('tasin-invoices', 'tasin-expenses')) and rest.endswith(('/void', '/reverse', '/adjust')):
         action = 'approve'                                # undoing money needs more than data entry
     elif rest.startswith('backup'):
         action = 'export'

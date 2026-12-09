@@ -330,6 +330,117 @@ def owner_payment_receipt(request, org_id: int, owner_id: int, entry_id: int):
     return ost.payment_receipt(org, _party(org, owner_id, 'owner'), entry_id)
 
 
+class ExpenseRequestIn(Schema):
+    date: Date
+    category: str
+    title: str
+    amount: Decimal
+    note: str = ''
+    vehicle_reg: str = ''
+    paid_to: str = ''
+    payment_method: str = 'Cash'
+    account_id: Optional[int] = None
+    reference: str = ''
+    submit: bool = False
+
+
+class ExpenseRequestPayIn(Schema):
+    account_id: Optional[int] = None
+    payment_method: Optional[str] = None
+
+
+class ExpenseRequestAdjustIn(ExpenseRequestIn):
+    reason: str
+
+
+@router.get('/orgs/{org_id}/expense-requests')
+def expense_requests(request, org_id: int, status: Optional[str] = None):
+    org, user = _ctx(request, org_id, 'expenses', 'view')
+    from ..models import ExpenseRequest
+    from ..services import expense_workflow as ew
+    qs = ExpenseRequest.objects.filter(organization=org).select_related('account', 'requested_by', 'decided_by', 'txn')
+    if status:
+        qs = qs.filter(status=status)
+    return [ew.as_dict(r) for r in qs[:500]]
+
+
+@router.post('/orgs/{org_id}/expense-requests')
+def expense_request_create(request, org_id: int, payload: ExpenseRequestIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
+    org, user = _ctx(request, org_id, 'expenses', 'create')
+    from ..services import expense_workflow as ew
+    req, replayed = ew.create(org, user, payload.dict(), payload.submit, (idem or '')[:80] or None)
+    return {**ew.as_dict(req), 'replayed': replayed}
+
+
+@router.get('/orgs/{org_id}/expense-requests/{req_id}')
+def expense_request_get(request, org_id: int, req_id: int):
+    org, user = _ctx(request, org_id, 'expenses', 'view')
+    from ..models import ExpenseRequest
+    from ..services import expense_workflow as ew
+    req = ExpenseRequest.objects.filter(pk=req_id, organization=org).select_related('account', 'requested_by', 'decided_by', 'txn').first()
+    if not req:
+        raise fin.FinanceError('not_found', 'Expense request not found', status=404)
+    return ew.as_dict(req, with_events=True)
+
+
+@router.put('/orgs/{org_id}/expense-requests/{req_id}')
+def expense_request_edit(request, org_id: int, req_id: int, payload: ExpenseRequestIn):
+    org, user = _ctx(request, org_id, 'expenses', 'edit')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.update(org, user, req_id, payload.dict()))
+
+
+@router.delete('/orgs/{org_id}/expense-requests/{req_id}')
+def expense_request_delete(request, org_id: int, req_id: int):
+    org, user = _ctx(request, org_id, 'expenses', 'delete')
+    from ..services import expense_workflow as ew
+    ew.delete_draft(org, user, req_id)
+    return {'success': True}
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/submit')
+def expense_request_submit(request, org_id: int, req_id: int):
+    org, user = _ctx(request, org_id, 'expenses', 'create')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.submit(org, user, req_id))
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/approve')
+def expense_request_approve(request, org_id: int, req_id: int):
+    org, user = _ctx(request, org_id, 'expenses', 'approve')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.approve(org, user, req_id))
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/reject')
+def expense_request_reject(request, org_id: int, req_id: int, payload: ReverseIn):
+    org, user = _ctx(request, org_id, 'expenses', 'approve')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.reject(org, user, req_id, payload.reason))
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/pay')
+def expense_request_pay(request, org_id: int, req_id: int, payload: ExpenseRequestPayIn):
+    org, user = _ctx(request, org_id, 'expenses', 'approve')
+    from ..services import expense_workflow as ew
+    req, replayed = ew.pay(org, user, req_id, payload.account_id, payload.payment_method)
+    return {**ew.as_dict(req), 'replayed': replayed}
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/reverse')
+def expense_request_reverse(request, org_id: int, req_id: int, payload: ReverseIn):
+    org, user = _ctx(request, org_id, 'expenses', 'approve')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.reverse(org, user, req_id, payload.reason))
+
+
+@router.post('/orgs/{org_id}/expense-requests/{req_id}/adjust')
+def expense_request_adjust(request, org_id: int, req_id: int, payload: ExpenseRequestAdjustIn):
+    org, user = _ctx(request, org_id, 'expenses', 'approve')
+    from ..services import expense_workflow as ew
+    return ew.as_dict(ew.adjust(org, user, req_id, payload.dict(), payload.reason))
+
+
 @router.get('/orgs/{org_id}/rent-accruals/preview')
 def rent_preview(request, org_id: int, period: str, owner_id: Optional[int] = None):
     org, user = _ctx(request, org_id, 'owners', 'view')

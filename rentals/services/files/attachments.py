@@ -9,7 +9,7 @@ import zipfile
 from django.conf import settings
 from django.db import IntegrityError, OperationalError, ProgrammingError, transaction
 from django.db.models import Sum, Count, Q
-from ...models import Attachment, Party, Vehicle, TasinAgreement, MaintenanceRecord, AccountTransaction
+from ...models import Attachment, Party, Vehicle, TasinAgreement, MaintenanceRecord, AccountTransaction, ExpenseRequest
 from ..audit import audit
 from ..finance import FinanceError
 from . import images
@@ -26,6 +26,7 @@ ENTITIES = {
     'agreement': ('agreement', 'agreements', lambda org: TasinAgreement.objects.filter(organization=org)),
     'maintenance': ('maintenance', 'maintenance', lambda org: MaintenanceRecord.objects.filter(organization=org)),
     'transaction': ('transaction', 'accounts', lambda org: AccountTransaction.objects.filter(organization=org)),
+    'expense_request': ('expense_request', 'expenses', lambda org: ExpenseRequest.objects.filter(organization=org)),
 }
 CATEGORIES = {
     'owner': {'nid', 'ownership', 'financial', 'other'},
@@ -35,6 +36,7 @@ CATEGORIES = {
     'agreement': {'agreement_pdf', 'scan', 'stamp_paper', 'signed', 'legal', 'other'},
     'maintenance': {'bill', 'invoice', 'damage', 'other'},
     'transaction': {'receipt', 'bill', 'voucher', 'other'},
+    'expense_request': {'receipt', 'bill', 'voucher', 'other'},
 }
 PROFILE_ENTITIES = {'owner', 'driver', 'client', 'vehicle'}
 # identity papers: visible only to users who may EDIT the module (view-only roles never see or fetch them)
@@ -405,8 +407,8 @@ def profile_map(org, field):
 
 ENTITY_Q = {'owner': Q(party__kind='owner'), 'driver': Q(party__kind='driver'), 'client': Q(party__kind='customer'),
             'vehicle': Q(vehicle__isnull=False), 'agreement': Q(agreement__isnull=False), 'maintenance': Q(maintenance__isnull=False),
-            'transaction': Q(transaction__isnull=False)}
-ENTITY_FK = {'owner': 'party', 'driver': 'party', 'client': 'party', 'vehicle': 'vehicle', 'agreement': 'agreement', 'maintenance': 'maintenance', 'transaction': 'transaction'}
+            'transaction': Q(transaction__isnull=False), 'expense_request': Q(expense_request__isnull=False)}
+ENTITY_FK = {'owner': 'party', 'driver': 'party', 'client': 'party', 'vehicle': 'vehicle', 'agreement': 'agreement', 'maintenance': 'maintenance', 'transaction': 'transaction', 'expense_request': 'expense_request'}
 
 
 def entity_info(att):
@@ -428,6 +430,9 @@ def entity_info(att):
     if et == 'maintenance':
         m = att.maintenance
         return et, m.pk, m.service_type, m.vehicle.registration if m.vehicle_id else ''
+    if et == 'expense_request':
+        r = att.expense_request
+        return et, r.pk, f'{r.request_no} {r.title}'[:80], r.status
     t = att.transaction
     return et, t.pk, t.reference or (t.description or '')[:60] or f'Transaction {t.pk}', ''
 
@@ -460,7 +465,7 @@ def central_list(org, modules_view, modules_edit, *, entity=None, entity_id=None
         rows = rows.filter(Q(original_name__icontains=q) | Q(description__icontains=q) | Q(category__icontains=q) | Q(party__name__icontains=q) | Q(vehicle__registration__icontains=q)
                            | Q(agreement__title__icontains=q) | Q(transaction__reference__icontains=q))
     total = rows.count()
-    rows = rows.select_related('uploaded_by', 'party', 'vehicle', 'vehicle__detail', 'agreement', 'maintenance', 'maintenance__vehicle', 'transaction')
+    rows = rows.select_related('uploaded_by', 'party', 'vehicle', 'vehicle__detail', 'agreement', 'maintenance', 'maintenance__vehicle', 'transaction', 'expense_request')
     items = []
     for a in rows.order_by('-created_at')[offset:offset + limit]:
         d = to_dict(a, org.pk)

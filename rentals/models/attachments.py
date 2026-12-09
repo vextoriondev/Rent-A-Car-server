@@ -12,8 +12,9 @@ from .organizations import Organization
 from .parties import Party, Vehicle
 from .finance import TasinAgreement
 from .tasin import MaintenanceRecord, AccountTransaction
+from .expense_requests import ExpenseRequest
 
-OWNER_FIELDS = ('party', 'vehicle', 'agreement', 'maintenance', 'transaction')
+OWNER_FIELDS = ('party', 'vehicle', 'agreement', 'maintenance', 'transaction', 'expense_request')
 
 
 class Attachment(models.Model):
@@ -36,6 +37,7 @@ class Attachment(models.Model):
     agreement = models.ForeignKey(TasinAgreement, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
     maintenance = models.ForeignKey(MaintenanceRecord, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
     transaction = models.ForeignKey(AccountTransaction, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
+    expense_request = models.ForeignKey(ExpenseRequest, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
 
     kind = models.CharField(max_length=10, choices=Kind.choices, default=Kind.DOCUMENT)
     category = models.CharField(max_length=40, blank=True, default='')
@@ -72,15 +74,17 @@ class Attachment(models.Model):
             models.Index(fields=['agreement']),
             models.Index(fields=['maintenance']),
             models.Index(fields=['transaction']),
+            models.Index(fields=['expense_request']),
             models.Index(fields=['sha256']),
         ]
         constraints = [
             models.CheckConstraint(name='attachment_exactly_one_owner', condition=(
-                Q(party__isnull=False, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=False, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=False, maintenance__isnull=True, transaction__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=False, transaction__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=False))),
+                Q(party__isnull=False, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(party__isnull=True, vehicle__isnull=False, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=False, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=False, transaction__isnull=True, expense_request__isnull=True)
+                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=False, expense_request__isnull=True)
+                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=False))),
             # one profile picture per person / per vehicle, enforced by the database
             models.UniqueConstraint(fields=['party'], condition=Q(kind='profile'), name='uniq_profile_per_party'),
             models.UniqueConstraint(fields=['vehicle'], condition=Q(kind='profile'), name='uniq_profile_per_vehicle'),
