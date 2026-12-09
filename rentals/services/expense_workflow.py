@@ -69,7 +69,8 @@ def create(org, user, data, submit=False, key=None):
 
 
 def _locked(org, pk):
-    req = R.objects.select_for_update().filter(pk=pk, organization=org).select_related('account', 'txn').first()
+    # lock only the request row: PostgreSQL refuses FOR UPDATE across the nullable side of the joins to account / txn
+    req = R.objects.select_for_update(of=('self',)).filter(pk=pk, organization=org).select_related('account', 'txn').first()
     if not req:
         raise fin.FinanceError('not_found', 'Expense request not found', status=404)
     return req
