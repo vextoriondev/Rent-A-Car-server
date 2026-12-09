@@ -270,6 +270,25 @@ def salary_run(request, org_id: int, payload: SalaryRunIn):
     return fin.accrue_salaries(org, user, payload.period, payload.dry_run)
 
 
+class AllowanceRunIn(Schema):
+    period: str
+    driver_id: Optional[int] = None
+    dry_run: bool = False
+
+
+@router.post('/orgs/{org_id}/allowance-runs')
+def allowance_run(request, org_id: int, payload: AllowanceRunIn):
+    org, user = _ctx(request, org_id, 'drivers', 'create')
+    return fin.generate_allowances(org, user, payload.period, payload.driver_id, payload.dry_run)
+
+
+@router.post('/orgs/{org_id}/allowance-runs/{entry_id}/reverse')
+def allowance_reverse(request, org_id: int, entry_id: int, payload: ReverseIn):
+    org, user = _ctx(request, org_id, 'drivers', 'approve')
+    rev = fin.reverse_allowance_entry(org, user, entry_id, payload.reason)
+    return {'success': True, 'reversalId': rev.pk}
+
+
 @router.post('/orgs/{org_id}/salary-payments/{payment_id}/reverse')
 def reverse_salary(request, org_id: int, payment_id: int, payload: ReverseIn):
     org, user = _ctx(request, org_id, 'drivers', 'approve')
@@ -704,10 +723,11 @@ class FinanceSettingsIn(Schema):
     rent_proration: Optional[str] = None
     fuel_default_direction: Optional[str] = None
     fuel_default_settlement: Optional[str] = None
+    allowance_mode: Optional[str] = None
 
 
 def _settings_out(fs):
-    return {'rentProration': fs.rent_proration, 'fuelDefaultDirection': fs.fuel_default_direction, 'fuelDefaultSettlement': fs.fuel_default_settlement,
+    return {'rentProration': fs.rent_proration, 'fuelDefaultDirection': fs.fuel_default_direction, 'fuelDefaultSettlement': fs.fuel_default_settlement, 'allowanceMode': fs.allowance_mode,
             'updatedAt': fs.updated_at.isoformat(), 'updatedBy': fs.updated_by.get_username() if fs.updated_by_id else '',
             'provisional': True,
             'note': 'Provisional policy pending client confirmation. Changing it never recalculates already-posted rent or settlements.'}
@@ -722,7 +742,7 @@ def get_settings(request, org_id: int):
 @router.put('/orgs/{org_id}/finance-settings')
 def put_settings(request, org_id: int, payload: FinanceSettingsIn):
     org, user = _ctx(request, org_id, 'settings', 'edit')
-    return _settings_out(fin.update_finance_settings(org, user, payload.rent_proration, payload.fuel_default_direction, payload.fuel_default_settlement))
+    return _settings_out(fin.update_finance_settings(org, user, payload.rent_proration, payload.fuel_default_direction, payload.fuel_default_settlement, payload.allowance_mode))
 
 
 # ─── owner additional charges, issue reversal, expense summary ──────────────

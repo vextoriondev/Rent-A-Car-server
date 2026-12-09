@@ -14,7 +14,7 @@ from .notifications import NotificationOutbox, NotificationDelivery
 from .idempotency import IdempotencyRecord
 from .preferences import UserPreference
 from .finance import PartyLedgerEntry, SalaryPayment, RentAccrual, ReplacementAssignment, TasinAgreement
-from .garage import GarageLedgerEntry, FinanceSettings, LoginThrottle
+from .garage import GarageLedgerEntry, FinanceSettings, LoginThrottle, DriverAllowanceLine
 from .attachments import Attachment
 from .sms import SmsConfig, SmsLog
 from .finnotify import NotifySettings, NotifySequence, NotifyTemplate, FinancialEvent, FinancialNotification
@@ -27,7 +27,7 @@ from .tasin import (
     UserProfile, UserModulePermission, AccessRequest
 )
 
-__all__ = ['NotifySettings','NotifySequence','NotifyTemplate','FinancialEvent','FinancialNotification','SmsConfig','SmsLog','Attachment','uid','Organization','Branch','Membership','Party','Contact','PartyUser','Vehicle','Agreement','DriverAgreement','DriverAgreementVersion','VehicleOwnership','DriverAssignment','AgreementVersion','Period','Obligation',
+__all__ = ['DriverAllowanceLine','NotifySettings','NotifySequence','NotifyTemplate','FinancialEvent','FinancialNotification','SmsConfig','SmsLog','Attachment','uid','Organization','Branch','Membership','Party','Contact','PartyUser','Vehicle','Agreement','DriverAgreement','DriverAgreementVersion','VehicleOwnership','DriverAssignment','AgreementVersion','Period','Obligation',
     'Expense','OwnerOffset','ExpenseCategory','ExpenseRule','Approval','Payment','Allocation','OrgSettings','Settlement','SettlementLine','MaintenanceCase','Document','AuditEvent','Account','JournalEntry','JournalLine','Charge','Invoice','InvoiceLine','InvoiceSequence',
     'NotificationOutbox','NotificationDelivery','IdempotencyRecord','UserPreference',
     'VehicleDetail','PartyDetail','Duty','Garage','MaintenanceRecord','VehiclePaper','FinancialAccount','AccountTransaction','SystemAlert','CompanyProfile',

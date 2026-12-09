@@ -60,8 +60,27 @@ class FinanceSettings(models.Model):
     rent_proration = models.CharField(max_length=16, choices=Proration.choices, default=Proration.FULL_MONTH)
     fuel_default_direction = models.CharField(max_length=16, default='driver_owes')            # driver_owes | company_owes
     fuel_default_settlement = models.CharField(max_length=20, default='carry_forward')          # salary_deduction | cash | carry_forward
+    allowance_mode = models.CharField(max_length=16, default='manual')   # manual | per_duty | per_attendance
     updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class DriverAllowanceLine(models.Model):
+    """One duty or attendance day that already produced a daily allowance. The partial unique constraint is what stops the same record
+    paying an allowance twice; a line is only released (status 'reversed') by an authorised reversal of the ledger entry that holds it."""
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='allowance_lines')
+    driver = models.ForeignKey('Party', on_delete=models.PROTECT, related_name='allowance_lines')
+    source_type = models.CharField(max_length=12)                 # duty | attendance
+    source_id = models.PositiveIntegerField()
+    period = models.CharField(max_length=7)
+    rate = models.DecimalField(max_digits=12, decimal_places=2)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    entry = models.ForeignKey('PartyLedgerEntry', on_delete=models.PROTECT, related_name='allowance_lines')
+    status = models.CharField(max_length=10, default='posted')    # posted | reversed
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['organization', 'source_type', 'source_id'], condition=Q(status='posted'), name='uniq_allowance_per_record')]
 
 
 class LoginThrottle(models.Model):

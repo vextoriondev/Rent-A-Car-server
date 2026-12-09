@@ -17,7 +17,7 @@ from .helpers import DomainError
 from .audit import audit
 from ..models import (
     Party, Vehicle, PartyDetail, PartyLedgerEntry as E, SalaryPayment, RentAccrual, AccountTransaction, FinancialAccount,
-    ReplacementAssignment, TasinInvoice, TasinInvoicePayment, FinanceSettings,
+    ReplacementAssignment, TasinInvoice, TasinInvoicePayment, FinanceSettings, Duty, DriverAttendance,
 )
 
 ZERO = Decimal('0.00')
@@ -515,10 +515,10 @@ def get_finance_settings(org):
 PRORATION = {c.value for c in FinanceSettings.Proration}
 
 
-def update_finance_settings(org, user, rent_proration=None, fuel_default_direction=None, fuel_default_settlement=None):
+def update_finance_settings(org, user, rent_proration=None, fuel_default_direction=None, fuel_default_settlement=None, allowance_mode=None):
     """Change the accounting policy. Already-posted accruals and settlements are never recalculated; every change is audited."""
     fs = get_finance_settings(org)
-    before = {'rent_proration': fs.rent_proration, 'fuel_default_direction': fs.fuel_default_direction, 'fuel_default_settlement': fs.fuel_default_settlement}
+    before = {'rent_proration': fs.rent_proration, 'fuel_default_direction': fs.fuel_default_direction, 'fuel_default_settlement': fs.fuel_default_settlement, 'allowance_mode': fs.allowance_mode}
     if rent_proration is not None:
         if rent_proration not in PRORATION:
             raise FinanceError('invalid_setting', 'Unknown rent proration method')
@@ -531,9 +531,13 @@ def update_finance_settings(org, user, rent_proration=None, fuel_default_directi
         if fuel_default_settlement not in ('salary_deduction', 'cash', 'carry_forward'):
             raise FinanceError('invalid_setting', 'Unknown fuel/gas settlement method')
         fs.fuel_default_settlement = fuel_default_settlement
+    if allowance_mode is not None:
+        if allowance_mode not in ('manual', 'per_duty', 'per_attendance'):
+            raise FinanceError('invalid_setting', 'Allowance method must be manual, per duty or per attendance day')
+        fs.allowance_mode = allowance_mode
     fs.updated_by = user if getattr(user, 'pk', None) else None
     fs.save()
-    after = {'rent_proration': fs.rent_proration, 'fuel_default_direction': fs.fuel_default_direction, 'fuel_default_settlement': fs.fuel_default_settlement}
+    after = {'rent_proration': fs.rent_proration, 'fuel_default_direction': fs.fuel_default_direction, 'fuel_default_settlement': fs.fuel_default_settlement, 'allowance_mode': fs.allowance_mode}
     if before != after:
         audit(org, user, 'finance.settings.update', 'finance_settings', fs.pk, before=before, after=after)
     return fs
@@ -1029,7 +1033,7 @@ def reverse_owner_charge(org, owner_id, entry_id, user, reason):
     return rev
 
 
-DRIVER_EARNING_KINDS = {'bonus': 'Bonus', 'food_allowance': 'Food allowance', 'overtime': 'Overtime', 'other_allowance': 'Other allowance'}
+DRIVER_EARNING_KINDS = {'daily_allowance': 'Daily allowance', 'bonus': 'Bonus', 'food_allowance': 'Food allowance', 'overtime': 'Overtime', 'other_allowance': 'Other allowance'}
 
 
 def driver_earning(org, driver_id, user, kind, amount, on_date, note='', reference='', key=None):
@@ -1038,6 +1042,8 @@ def driver_earning(org, driver_id, user, kind, amount, on_date, note='', referen
     Idempotent by key. Reverse it with the ordinary ledger-entry reversal."""
     if kind not in DRIVER_EARNING_KINDS:
         raise FinanceError('invalid_earning_kind', 'Choose bonus, food allowance, overtime or other allowance')
+    if kind == 'daily_allowance' and get_finance_settings(org).allowance_mode != 'manual':
+        raise FinanceError('automatic_allowance', 'Daily allowance is calculated automatically; use Generate allowances instead of typing it', status=409)
     amount = money(amount, field='Amount')
     with transaction.atomic():
         driver = lock_party(org, driver_id, 'driver')
@@ -1130,3 +1136,85 @@ def custom_transaction(*args, **kwargs):
         return _custom_transaction(*args, **kwargs)
     except IntegrityError:
         raise FinanceError('duplicate_reference', 'This reference already exists', status=409)
+
+
+# ─── automatic daily allowance (per eligible duty or per eligible attendance day) ──────────
+
+ELIGIBLE_ATTENDANCE = ('Present', 'On Duty')
+
+
+def _eligible_records(org, driver, mode, first, last):
+    """Records that may earn an allowance. Cancelled/unfinished duties and Absent/Leave/unrecorded days never count."""
+    if mode == 'per_duty':
+        return [('duty', d.pk) for d in Duty.objects.filter(organization=org, driver=driver, status='Completed', date__gte=first, date__lte=last).order_by('date', 'id')]
+    return [('attendance', a.pk) for a in DriverAttendance.objects.filter(organization=org, driver=driver, status__in=ELIGIBLE_ATTENDANCE, date__gte=first, date__lte=last).order_by('date', 'id')]
+
+
+def generate_allowances(org, user, period, driver_id=None, dry_run=False):
+    """Post the daily allowance for one month. Incremental and repeatable: a duty/attendance record that already produced an allowance is
+    skipped, so running it again only adds records that became eligible since. The amount joins the driver's salary payable (no second
+    cash expense is created, and the monthly salary payment pays it together with the base salary)."""
+    from ..models import DriverAllowanceLine as L
+    mode = get_finance_settings(org).allowance_mode
+    if mode == 'manual':
+        raise FinanceError('manual_mode', 'Automatic allowance is off. Choose per duty or per attendance day in settings first.', status=409)
+    period = month_key(period)
+    first, last = month_bounds(period)
+    if first > date.today():
+        raise FinanceError('future_period', 'Allowances cannot be generated for a future month')
+    drivers = Party.objects.filter(organization=org, kind=Party.Kind.DRIVER).select_related('detail').order_by('name')
+    if driver_id:
+        drivers = drivers.filter(pk=driver_id)
+    created, no_rate, cancelled_warn = [], [], []
+    for d in drivers:
+        det = getattr(d, 'detail', None)
+        if det and det.status == 'Inactive':
+            continue
+        rate = (det.daily_allowance if det else ZERO) or ZERO
+        with transaction.atomic():
+            lock_party(org, d.pk, 'driver')
+            posted = set(L.objects.filter(organization=org, driver=d, status='posted').values_list('source_type', 'source_id'))
+            for (st, sid) in posted:    # a posted allowance whose duty was cancelled later is reported, never silently changed
+                if st == 'duty' and Duty.objects.filter(pk=sid, organization=org, status='Cancelled').exists():
+                    cancelled_warn.append({'driverId': d.pk, 'duty': sid})
+            fresh = [r for r in _eligible_records(org, d, mode, first, last) if r not in posted]
+            if not fresh:
+                continue
+            if rate <= 0:
+                no_rate.append({'driverId': d.pk, 'name': d.name})
+                continue
+            amount = money(rate * len(fresh))
+            row = {'driverId': d.pk, 'name': d.name, 'units': len(fresh), 'rate': S(rate), 'amount': S(amount)}
+            if not dry_run:
+                batch = L.objects.filter(organization=org, driver=d, period=period).values('entry_id').distinct().count() + 1
+                entry, _ = post_entry(org, d, A.DRIVER_SALARY, T.ACCRUAL, amount, min(last, date.today()), user,
+                                      unique_key=f'allowance:{d.pk}:{period}:{batch}', period=period,
+                                      description=f'Daily allowance: {len(fresh)} {"duty" if mode == "per_duty" else "attendance day"}(s) x Tk {rate}',
+                                      source_type='driver_allowance', source_id=mode)
+                L.objects.bulk_create([L(organization=org, driver=d, source_type=st, source_id=sid, period=period, rate=rate, amount=rate, entry=entry) for st, sid in fresh])
+                row['entryId'] = entry.pk
+            created.append(row)
+    if created and not dry_run:
+        audit(org, user, 'driver.allowance.generate', 'organization', org.pk, after={'period': period, 'mode': mode, 'drivers': len(created)})
+    return {'period': period, 'mode': mode, 'dryRun': dry_run, 'created': created, 'missingRate': no_rate, 'cancelledAfterPosting': cancelled_warn,
+            'total': S(sum((Decimal(r['amount']) for r in created), ZERO))}
+
+
+def reverse_allowance_entry(org, user, entry_id, reason):
+    """Authorised correction of one generated allowance batch: reverses the ledger entry and frees its records. Refused when already paid out."""
+    from ..models import DriverAllowanceLine as L
+    if not (reason or '').strip():
+        raise FinanceError('reason_required', 'A reason is required')
+    with transaction.atomic():
+        e = E.objects.filter(pk=entry_id, organization=org, source_type='driver_allowance').first()
+        if not e:
+            raise FinanceError('not_found', 'Allowance entry not found', status=404)
+        driver = lock_party(org, e.party_id, 'driver')
+        if E.objects.filter(reverses=e).exists():
+            raise FinanceError('already_reversed', 'Already reversed', status=409)
+        if balance(driver, A.DRIVER_SALARY) - e.delta < 0:
+            raise FinanceError('already_settled', 'Part of this allowance was already paid; reverse the salary payment first', status=409)
+        rev = reverse_entry(org, e, user, reason)
+        L.objects.filter(entry=e).update(status='reversed')
+        audit(org, user, 'driver.allowance.reverse', 'party', driver.pk, reason=reason)
+    return rev
