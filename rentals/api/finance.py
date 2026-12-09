@@ -285,6 +285,32 @@ def owner_finance(request, org_id: int, owner_id: int, date_from: Optional[date]
     return fin.owner_summary(org, _party(org, owner_id, 'owner'), date_from, date_to)
 
 
+@router.get('/orgs/{org_id}/owners/{owner_id}/profile')
+def owner_profile_view(request, org_id: int, owner_id: int):
+    org, user = _ctx(request, org_id, 'owners', 'view')
+    from ..services import owner_statement as ost
+    return ost.owner_profile(org, _party(org, owner_id, 'owner'))
+
+
+@router.get('/orgs/{org_id}/owners/{owner_id}/statement')
+def owner_statement_view(request, org_id: int, owner_id: int, date_from: Optional[date] = None, date_to: Optional[date] = None,
+                         month: Optional[str] = None, vehicle_id: Optional[int] = None):
+    org, user = _ctx(request, org_id, 'owners', 'view')
+    from ..services import owner_statement as ost
+    if month and (len(month) != 7 or month[4] != '-' or not month[:4].isdigit() or not month[5:].isdigit() or not 1 <= int(month[5:]) <= 12):
+        raise fin.FinanceError('invalid_month', 'Month must look like 2026-11', status=422)
+    if date_from and date_to and date_to < date_from:
+        raise fin.FinanceError('invalid_range', 'The end date is before the start date', status=422)
+    return ost.owner_statement(org, _party(org, owner_id, 'owner'), date_from, date_to, vehicle_id, month)
+
+
+@router.get('/orgs/{org_id}/owners/{owner_id}/payments/{entry_id}/receipt')
+def owner_payment_receipt(request, org_id: int, owner_id: int, entry_id: int):
+    org, user = _ctx(request, org_id, 'owners', 'view')
+    from ..services import owner_statement as ost
+    return ost.payment_receipt(org, _party(org, owner_id, 'owner'), entry_id)
+
+
 @router.get('/orgs/{org_id}/rent-accruals/preview')
 def rent_preview(request, org_id: int, period: str, owner_id: Optional[int] = None):
     org, user = _ctx(request, org_id, 'owners', 'view')

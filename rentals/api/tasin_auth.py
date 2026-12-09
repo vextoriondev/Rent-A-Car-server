@@ -24,7 +24,7 @@ PARTY_MODULE = {'owner': 'owners', 'driver': 'drivers', 'customer': 'clients'}
 RULES = [
     (r'^parties/\d+/', PARTY),
     (r'^(drivers/\d+/(finance|advances|fuel-gas|salary-payments|earnings)|salary-payments/\d+/reverse|salary-accruals|replacements)(/|$)', 'drivers'),
-    (r'^(owners/\d+/(finance|ledger-payments)|rent-accruals)(/|$)', 'owners'),
+    (r'^(owners/\d+/(finance|ledger-payments|profile|statement|payments/\d+/receipt)|rent-accruals)(/|$)', 'owners'),
     (r'^clients/\d+/(finance|ledger-payments)$', 'clients'),
     (r'^vehicles/\d+/documents$', 'agreements'),
     (r'^vehicles/\d+/(payments|billing)$', 'accounts'),
