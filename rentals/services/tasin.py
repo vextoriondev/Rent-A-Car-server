@@ -1,6 +1,7 @@
 from decimal import Decimal
 from urllib.parse import quote
 from .audit import audit
+from .trips import stamp
 from .finance import FinanceError
 from .sms_alpha import normalize_number, local_number
 from ..models import TasinAgreement
@@ -148,11 +149,12 @@ def get_dashboard_kpis(org: Organization, target_date=None, period='Monthly'):
     bank_balance = sum(a.current_balance for a in accounts if a.account_type in ('Bank', 'Mobile Banking'))
 
     # Duties for today
-    today_duties = Duty.objects.filter(organization=org, date=target_date)
+    today_duties = Duty.objects.filter(organization=org, date__lte=target_date).filter(
+        Q(date=target_date) | Q(ended_at__date__gte=target_date))
     running_duties = today_duties.filter(status='Running').count()
     completed_duties = today_duties.filter(status='Completed').count()
     scheduled_duties = today_duties.filter(status='Scheduled').count()
-    today_revenue = sum(d.total_amount for d in today_duties.exclude(status='Cancelled'))
+    today_revenue = sum(d.total_amount for d in today_duties.filter(date=target_date).exclude(status='Cancelled'))
 
     # Expenses for today
     ledger = AccountTransaction.objects.filter(organization=org)
@@ -750,6 +752,7 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
     att_map = {}
     for a in attendances:
         att_map[(a.driver_id, a.date.day)] = {
+            'startedAt': stamp(a.started_at), 'endedAt': stamp(a.ended_at),
             'status': a.status,
             'notes': a.notes,
             'duty_id': a.duty_id
@@ -764,6 +767,7 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
             counts[rec['status']] = counts.get(rec['status'], 0) + 1
             daily_records.append({
                 'day': day,
+                'startedAt': rec.get('startedAt', ''), 'endedAt': rec.get('endedAt', ''),
                 'status': rec['status'],
                 'notes': rec['notes']
             })
@@ -789,12 +793,13 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
 def dispatch_duty_trip_sheet(duty: Duty, channel: str = 'SMS', notes: str = ''):
     """Prepare a trip sheet for the driver and hand it to the operator's own WhatsApp / SMS app. The server does not claim to have
     sent anything: the row is recorded as 'Queued' (prepared) because delivery happens outside this system."""
-    phone = normalize_number(duty.driver.phone if duty.driver else '')
+    phone = normalize_number(duty.driver_phone or (duty.driver.phone if duty.driver else ''))
     if not phone:
         raise FinanceError('no_driver_phone', 'The assigned driver has no valid mobile number. Add it to the driver first.')
     message = notes.strip() or (
         f"TASIN ENTERPRISE TRIP SHEET #{duty.duty_id}\n"
-        f"Date: {duty.date}\n"
+        f"Date: {stamp(duty.started_at) or duty.date} to {stamp(duty.ended_at) or duty.end_time or 'open'}\n"
+        f"Driver: {duty.driver_name} / Owner: {duty.owner_name}\n"
         f"Client: {duty.client_name}\n"
         f"Vehicle: {duty.vehicle_reg}\n"
         f"Pickup: {duty.pickup_location} ({duty.start_time})\n"
@@ -916,7 +921,7 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
     elif module == 'duties':
         qs = Duty.objects.filter(organization=org)
         if start_date:
-            qs = qs.filter(date__gte=start_date)
+            qs = qs.filter(Q(date__gte=start_date) | Q(ended_at__date__gte=start_date))
         if end_date:
             qs = qs.filter(date__lte=end_date)
         if status_filter:
@@ -925,7 +930,15 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
             row = {
                 'duty_id': d.duty_id,
                 'date': d.date.isoformat(),
+                'start': stamp(d.started_at) or d.start_time,
+                'end': stamp(d.ended_at) or d.end_time,
                 'client': d.client_name,
+                'customer_type': d.customer_type,
+                'contact': d.customer_contact,
+                'address': d.customer_address,
+                'owner': d.owner_name,
+                'driver_phone': d.driver_phone,
+                'invoice': f'WI-{d.pk}' if d.walkin_invoice_at else '',
                 'vehicle': d.vehicle_reg,
                 'driver': d.driver_name,
                 'pickup': d.pickup_location,
@@ -971,14 +984,15 @@ def build_custom_report(org: Organization, module: str, fields: list, start_date
     elif module == 'maintenance':
         qs = MaintenanceRecord.objects.filter(organization=org)
         if start_date:
-            qs = qs.filter(date__gte=start_date)
+            qs = qs.filter(Q(date__gte=start_date) | Q(ended_at__date__gte=start_date))
         if end_date:
             qs = qs.filter(date__lte=end_date)
         if status_filter:
             qs = qs.filter(status=status_filter)
         for m in qs:
             row = {'maintenance_id': m.maintenance_id, 'date': m.date.isoformat(), 'vehicle': m.vehicle_reg, 'garage': m.garage_name,
-                   'type': m.maintenance_type, 'total_cost': float(m.total_cost), 'status': m.status}
+                   'start': stamp(m.started_at), 'end': stamp(m.ended_at),
+                   'type': m.custom_purpose or m.service_type, 'total_cost': float(m.total_cost), 'status': m.status}
             result_rows.append({k: row.get(k, '') for k in fields} if fields else row)
 
     else:                                   # drivers, owners, clients, parties (all three)

@@ -8,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Sum, Q, ProtectedError, F
 from django.http import HttpRequest
-from ninja import Router, Schema, Header
+from ninja import Router, Schema, Header, Field
 from ninja.errors import HttpError
 from django.utils import timezone
 from .errors import ApiError
@@ -31,6 +31,7 @@ from ..services.tasin import (
     check_duplicate_expense, renew_agreement_service,
     reconcile_bank_statement, build_custom_report,
 )
+from ..services import trips
 from ..services import finance as fin
 from ..services import sms_alpha, finnotify, fin_events
 from ..services.audit import audit
@@ -78,17 +79,24 @@ def _resolve_actor(request: HttpRequest, org: Organization):
 class DutyIn(Schema):
     date: Date
     client_id: Optional[str] = ''
-    client_name: str
+    client_name: str = Field(max_length=180)
     vehicle_id: Optional[str] = ''
-    vehicle_reg: str
+    vehicle_reg: str = Field(max_length=64)
     driver_id: Optional[str] = ''
-    driver_name: str
-    pickup_location: str
-    destination: str
-    start_time: str
+    driver_name: str = Field(max_length=180)
+    pickup_location: str = Field(max_length=220)
+    destination: str = Field(max_length=220)
+    start_time: str = ''
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    customer_address: str = Field('', max_length=300)
+    owner_id: str = ''
+    owner_name: str = Field('', max_length=180)
+    driver_phone: str = Field('', max_length=40)
+    owner_phone: str = Field('', max_length=40)
     end_time: str = ''
     duty_type: Literal['Monthly', 'Daily', 'Trip', 'Outstation'] = 'Daily'
-    customer_contact: str = ''
+    customer_contact: str = Field('', max_length=40)
     description: str = ''
     agreed_rent: Decimal = D(0)
     fuel_cost: Decimal = D(0)
@@ -205,6 +213,8 @@ class GarageIn(Schema):
     status: str = 'Active'
 
 class MaintenanceIn(Schema):
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
     vehicle_reg: str
     garage_name: str
     date: Date
@@ -360,6 +370,8 @@ class InvoicePaymentIn(Schema):
     notes: Optional[str] = ''
 
 class AttendanceIn(Schema):
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
     driver_id: int
     date: Date
     status: Literal['Present', 'Absent', 'On Duty', 'Leave'] = 'Present'
@@ -371,15 +383,16 @@ class DispatchIn(Schema):
     notes: str = ''
 
 class SparePartIn(Schema):
-    part_code: str
-    name: str
-    category: str = 'Mobil/Oil'
-    unit: str = 'Litre'
+    part_code: str = Field(max_length=40)
+    name: str = Field(max_length=180)
+    category: str = Field('Mobil/Oil', max_length=80)
+    unit: str = Field('Litre', max_length=30)
     quantity: Decimal = D(0)
     cost_per_unit: Decimal = D(0)
-    supplier: Optional[str] = ''
+    supplier: Optional[str] = Field('', max_length=180)
     low_stock_threshold: Decimal = D(5)
     notes: Optional[str] = ''
+    expected_quantity: Decimal | None = None
 
 class PartConsumeIn(Schema):
     maintenance_id: int
@@ -1260,13 +1273,23 @@ def list_duties(request, org_id: int, date_val: str | None = None, status: str |
     org = _get_org(request, org_id)
     qs = Duty.objects.filter(organization=org)
     if date_val:
-        qs = qs.filter(date=date_val)
+        qs = qs.filter(date__lte=date_val).filter(Q(date=date_val) | Q(ended_at__date__gte=date_val))
     if status and status != 'All':
         qs = qs.filter(status=status)
     out = []
     for d in qs:
         out.append({
             'id': str(d.pk),
+            'customerType': d.customer_type or ('Company' if d.client_id else 'Walk-in'),
+            'customerAddress': d.customer_address,
+            'ownerId': str(d.owner_id or ''),
+            'ownerName': d.owner_name,
+            'ownerPhone': d.owner_phone,
+            'driverPhone': d.driver_phone,
+            'startedAt': trips.stamp(d.started_at),
+            'endedAt': trips.stamp(d.ended_at),
+            'invoiceNumber': f'WI-{d.pk}' if d.walkin_invoice_at else '',
+            'invoicedAt': trips.stamp(d.walkin_invoice_at),
             'dutyId': d.duty_id,
             'date': d.date.isoformat(),
             'clientId': str(d.client_id) if d.client_id else '',
@@ -1294,110 +1317,53 @@ def list_duties(request, org_id: int, date_val: str | None = None, status: str |
     return out
 
 @router.post('/orgs/{org_id}/tasin-duties')
+@transaction.atomic
 def create_duty(request, org_id: int, payload: DutyIn):
-    org = _get_org(request, org_id)
-    for v in (payload.agreed_rent, payload.fuel_cost, payload.overtime_charge, payload.driver_allowance, payload.additional_charge, payload.discount):
-        if v < 0:
-            raise fin.FinanceError('invalid_amount', 'Amounts cannot be negative')
-    total = payload.agreed_rent + payload.fuel_cost + payload.overtime_charge + payload.driver_allowance + payload.additional_charge - payload.discount
-    count = Duty.objects.filter(organization=org).count() + 1
-    duty_code = f'DTY-{count:03d}'
-    client = Party.objects.filter(pk=int(payload.client_id), organization=org).first() if payload.client_id and payload.client_id.isdigit() else None
-    vehicle = Vehicle.objects.filter(pk=int(payload.vehicle_id), organization=org).first() if payload.vehicle_id and payload.vehicle_id.isdigit() else None
-    driver = Party.objects.filter(pk=int(payload.driver_id), organization=org).first() if payload.driver_id and payload.driver_id.isdigit() else None
-
-    # Overlap and conflict validation
-    if payload.status in ('Scheduled', 'Running'):
-        if vehicle:
-            conflict_v = Duty.objects.filter(
-                organization=org,
-                vehicle=vehicle,
-                date=payload.date,
-                status__in=['Scheduled', 'Running']
-            ).first()
-            if conflict_v:
-                raise ApiError(409, f"Vehicle {payload.vehicle_reg} is already booked for Duty {conflict_v.duty_id} on {payload.date}")
-        if driver:
-            conflict_d = Duty.objects.filter(
-                organization=org,
-                driver=driver,
-                date=payload.date,
-                status__in=['Scheduled', 'Running']
-            ).first()
-            if conflict_d:
-                raise ApiError(409, f"Driver {payload.driver_name} is already assigned to Duty {conflict_d.duty_id} on {payload.date}")
-
-    d = Duty.objects.create(
-        organization=org,
-        duty_id=duty_code,
-        date=payload.date,
-        client=client,
-        client_name=payload.client_name.strip(),
-        vehicle=vehicle,
-        vehicle_reg=payload.vehicle_reg.strip(),
-        driver=driver,
-        driver_name=payload.driver_name.strip(),
-        pickup_location=payload.pickup_location.strip(),
-        destination=payload.destination.strip(),
-        start_time=payload.start_time.strip(),
-        end_time=payload.end_time.strip(),
-        duty_type=payload.duty_type,
-        customer_contact=payload.customer_contact.strip(),
-        description=payload.description.strip(),
-        agreed_rent=payload.agreed_rent,
-        fuel_cost=payload.fuel_cost,
-        overtime_charge=payload.overtime_charge,
-        driver_allowance=payload.driver_allowance,
-        additional_charge=payload.additional_charge,
-        discount=payload.discount,
-        total_amount=total,
-        status=payload.status
-    )
+    org = Organization.objects.select_for_update().get(pk=org_id)
+    number = Duty.objects.filter(organization=org).count() + 1
+    while Duty.objects.filter(organization=org, duty_id=f'DTY-{number:03d}').exists():
+        number += 1
+    d = Duty(organization=org, duty_id=f'DTY-{number:03d}', status=payload.status)
+    trips.assign(d, payload)
     if d.status == 'Running':
         _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
 
-def _duty_conflicts(org, payload, vehicle, driver, exclude_pk=None):
-    if payload.status not in ('Scheduled', 'Running'):
-        return
-    for field, obj, label in (('vehicle', vehicle, f'Vehicle {payload.vehicle_reg}'), ('driver', driver, f'Driver {payload.driver_name}')):
-        if not obj:
-            continue
-        qs = Duty.objects.filter(organization=org, date=payload.date, status__in=['Scheduled', 'Running'], **{field: obj})
-        if exclude_pk:
-            qs = qs.exclude(pk=exclude_pk)
-        other = qs.first()
-        if other:
-            raise ApiError(409, f"{label} is already booked for Duty {other.duty_id} on {payload.date}")
-
 
 @router.put('/orgs/{org_id}/tasin-duties/{duty_id}')
+@transaction.atomic
 def update_duty(request, org_id: int, duty_id: int, payload: DutyIn):
-    """Edit a duty. Money fields are recomputed on the server; an invoiced duty is locked (its amount is already billed)."""
-    org = _get_org(request, org_id)
-    for v in (payload.agreed_rent, payload.fuel_cost, payload.overtime_charge, payload.driver_allowance, payload.additional_charge, payload.discount):
-        if v < 0:
-            raise fin.FinanceError('invalid_amount', 'Amounts cannot be negative')
-    with transaction.atomic():
-        d = Duty.objects.select_for_update().filter(pk=duty_id, organization=org).first()
-        if not d:
-            raise ApiError(404, 'Duty not found')
-        if d.is_invoiced:
-            raise fin.FinanceError('duty_invoiced', 'This duty is already on an invoice and can no longer be edited', status=409)
-        client = Party.objects.filter(pk=int(payload.client_id), organization=org).first() if payload.client_id and payload.client_id.isdigit() else d.client
-        vehicle = Vehicle.objects.filter(pk=int(payload.vehicle_id), organization=org).first() if payload.vehicle_id and payload.vehicle_id.isdigit() else d.vehicle
-        driver = Party.objects.filter(pk=int(payload.driver_id), organization=org).first() if payload.driver_id and payload.driver_id.isdigit() else d.driver
-        _duty_conflicts(org, payload, vehicle, driver, exclude_pk=d.pk)
-        d.date, d.client, d.client_name = payload.date, client, payload.client_name.strip()
-        d.vehicle, d.vehicle_reg, d.driver, d.driver_name = vehicle, payload.vehicle_reg.strip(), driver, payload.driver_name.strip()
-        d.pickup_location, d.destination = payload.pickup_location.strip(), payload.destination.strip()
-        d.start_time, d.end_time, d.duty_type = payload.start_time.strip(), payload.end_time.strip(), payload.duty_type
-        d.customer_contact, d.description = payload.customer_contact.strip(), payload.description.strip()
-        d.agreed_rent, d.fuel_cost, d.overtime_charge = payload.agreed_rent, payload.fuel_cost, payload.overtime_charge
-        d.driver_allowance, d.additional_charge, d.discount = payload.driver_allowance, payload.additional_charge, payload.discount
-        d.total_amount = d.agreed_rent + d.fuel_cost + d.overtime_charge + d.driver_allowance + d.additional_charge - d.discount
-        d.save()
+    org = Organization.objects.select_for_update().get(pk=org_id)
+    d = Duty.objects.select_for_update().filter(pk=duty_id, organization=org).first()
+    if not d:
+        trips.fail('Duty not found.', 404)
+    if d.is_invoiced:
+        raise fin.FinanceError('duty_invoiced', 'An invoiced duty cannot be edited.', status=409)
+    previous = d.vehicle
+    trips.assign(d, payload)
+    if d.status == 'Running':
+        _sync_duty_status(previous)
+        _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'dutyId': d.duty_id, 'totalAmount': float(d.total_amount), 'success': True}
+
+
+@router.post('/orgs/{org_id}/tasin-duties/{duty_id}/walkin-invoice')
+@transaction.atomic
+def issue_walkin_invoice(request, org_id: int, duty_id: int):
+    """A numbered one-off document without posting a receivable to a fictitious account."""
+    from ..rbac import has_module_action
+    org = _get_org(request, org_id)
+    if not has_module_action(request.user, org, 'duties', 'create'):
+        trips.fail('Duty permission required.', 403)
+    d = Duty.objects.select_for_update().filter(organization=org, pk=duty_id).first()
+    if not d or d.client_id or d.customer_type != 'Walk-in' or d.status != 'Completed' or d.is_invoiced:
+        trips.fail('Select an uninvoiced completed walk-in duty.', 409)
+    d.is_invoiced = True
+    d.walkin_invoice_at = timezone.now()
+    d.walkin_invoice_by = request.user
+    d.save()
+    return {'invoice': f'WI-{d.pk}', 'amount': str(d.total_amount)}
+
 
 
 def _sync_duty_status(vehicle):
@@ -1418,11 +1384,15 @@ def _sync_duty_status(vehicle):
 def set_duty_status(request, org_id: int, duty_id: int, payload: DutyStatusIn):
     org = _get_org(request, org_id)
     with transaction.atomic():
+        Organization.objects.select_for_update().get(pk=org.pk)
         d = Duty.objects.select_for_update().filter(pk=duty_id, organization=org).first()
         if not d: raise ApiError(404, 'Duty not found')
         if d.is_invoiced and payload.status == 'Cancelled':
             raise fin.FinanceError('duty_invoiced', 'This duty is on an invoice. Cancel the invoice first, then cancel the duty.', status=409)
         d.status = payload.status
+        if d.walkin_invoice_at and payload.status != 'Completed':
+            trips.fail('An invoiced trip must remain completed.', 409)
+        trips.check_conflicts(d)
         d.save()
     _sync_duty_status(d.vehicle)
     return {'id': str(d.pk), 'status': d.status, 'success': True}
@@ -1661,6 +1631,7 @@ def list_maintenance(request, org_id: int):
         'vehicleReg': m.vehicle_reg,
         'garageName': m.garage_name,
         'date': m.date.isoformat(),
+        'startedAt': trips.stamp(m.started_at), 'endedAt': trips.stamp(m.ended_at),
         'problemDescription': m.problem_description,
         'serviceType': m.service_type,
         'customPurpose': m.custom_purpose,
@@ -1687,12 +1658,14 @@ def _require_not_paid(org, garage, reduction):
 
 
 @router.post('/orgs/{org_id}/tasin-maintenance')
+@transaction.atomic
 def create_maintenance(request, org_id: int, payload: MaintenanceIn):
     org = _get_org(request, org_id)
     custom_purpose = _clean_purpose(payload)
     _check_costs(payload)
     total = payload.labour_cost + payload.parts_cost
     count = MaintenanceRecord.objects.filter(organization=org).count() + 1
+    start, end = trips.interval(payload.started_at, payload.ended_at, payload.date)
     m = MaintenanceRecord.objects.create(
         organization=org,
         maintenance_id=f'MNT-{count:03d}',
@@ -1700,6 +1673,7 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
         vehicle_reg=payload.vehicle_reg.strip(),
         garage_name=payload.garage_name.strip(),
         date=payload.date,
+        started_at=start, ended_at=end,
         problem_description=payload.problem_description.strip(),
         service_type=payload.service_type,
         custom_purpose=custom_purpose,
@@ -1754,6 +1728,8 @@ def update_maintenance(request, org_id: int, mnt_id: int, payload: MaintenanceIn
         m.vehicle = Vehicle.objects.filter(organization=org, registration=m.vehicle_reg).first()
         m.garage, m.garage_name = g, payload.garage_name.strip()
         m.date = payload.date
+        if 'started_at' in payload.model_fields_set:
+            m.started_at, m.ended_at = trips.interval(payload.started_at, payload.ended_at, payload.date)
         m.problem_description = payload.problem_description.strip()
         m.service_type = payload.service_type
         m.custom_purpose = custom_purpose
@@ -3164,13 +3140,15 @@ def record_attendance(request, org_id: int, payload: AttendanceIn):
         raise ApiError(404, 'Driver not found')
     if payload.duty_id and not Duty.objects.filter(pk=payload.duty_id, organization=org).exists():
         raise ApiError(404, 'Duty not found')
+    start, end = trips.interval(payload.started_at, payload.ended_at, payload.date)
     att, created = DriverAttendance.objects.update_or_create(
         organization=org,
         driver=driver,
         date=payload.date,
         defaults={
+            **({'started_at': start, 'ended_at': end} if 'started_at' in payload.model_fields_set else {}),
             'status': payload.status,
-            'duty_id': payload.duty_id,
+            **({'duty_id': payload.duty_id} if 'duty_id' in payload.model_fields_set else {}),
             'notes': payload.notes or ''
         }
     )
@@ -3226,15 +3204,29 @@ def list_spare_parts(request, org_id: int):
     } for p in qs]
 
 @router.post('/orgs/{org_id}/spare-parts')
+@transaction.atomic
 def create_or_update_spare_part(request, org_id: int, payload: SparePartIn):
-    org = _get_org(request, org_id)
+    from ..rbac import has_module_action
+    org = Organization.objects.select_for_update().get(pk=org_id)
     if not payload.name.strip() or not payload.part_code.strip():
         raise fin.FinanceError('invalid_item', 'Part code and name are required')
     if payload.quantity < 0 or payload.cost_per_unit < 0 or payload.low_stock_threshold < 0:
         raise fin.FinanceError('invalid_amount', 'Stock, price and reorder level cannot be negative')
+    code = payload.part_code.strip()
+    existing = SparePart.objects.select_for_update().filter(organization=org, part_code__iexact=code).first()
+    if existing:
+        if 'expected_quantity' in payload.model_fields_set and payload.expected_quantity is None:
+            trips.fail('This part number is already in use.', 409)
+        if not has_module_action(request.user, org, 'maintenance', 'edit'):
+            trips.fail('Inventory edit permission required.', 403)
+        if payload.expected_quantity is not None and existing.quantity != payload.expected_quantity:
+            trips.fail('Stock changed. Refresh the inventory before editing.', 409)
+        code = existing.part_code
+    elif payload.expected_quantity is not None:
+        trips.fail('The inventory item no longer exists.', 404)
     p, created = SparePart.objects.update_or_create(
         organization=org,
-        part_code=payload.part_code.strip(),
+        part_code=code,
         defaults={
             'name': payload.name.strip(),
             'category': payload.category,
@@ -3243,7 +3235,7 @@ def create_or_update_spare_part(request, org_id: int, payload: SparePartIn):
             'cost_per_unit': payload.cost_per_unit,
             'supplier': payload.supplier or '',
             'low_stock_threshold': payload.low_stock_threshold,
-            'notes': payload.notes or ''
+            **({'notes': payload.notes or ''} if 'notes' in payload.model_fields_set else {}),
         }
     )
     return {'id': str(p.pk), 'partCode': p.part_code, 'name': p.name, 'quantity': float(p.quantity), 'success': True}

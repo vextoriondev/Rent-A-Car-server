@@ -86,6 +86,16 @@ class Duty(models.Model):
         ('Trip', 'Trip'), ('Outstation', 'Outstation')
     ]
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='duties')
+    started_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    owner = models.ForeignKey(Party, null=True, blank=True, on_delete=models.SET_NULL, related_name='duties_as_owner')
+    owner_name = models.CharField(max_length=180, blank=True)
+    customer_type = models.CharField(max_length=20, blank=True)
+    customer_address = models.CharField(max_length=300, blank=True)
+    driver_phone = models.CharField(max_length=40, blank=True)
+    owner_phone = models.CharField(max_length=40, blank=True)
+    walkin_invoice_at = models.DateTimeField(null=True, blank=True)
+    walkin_invoice_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name='+')
     duty_id = models.CharField(max_length=32, db_index=True) # e.g. DTY-001
     date = models.DateField()
     client = models.ForeignKey(Party, null=True, blank=True, on_delete=models.SET_NULL, related_name='duties_as_client')
@@ -157,6 +167,8 @@ class MaintenanceRecord(models.Model):
     garage = models.ForeignKey(Garage, null=True, blank=True, on_delete=models.SET_NULL, related_name='maintenances')
     garage_name = models.CharField(max_length=180)
     date = models.DateField()
+    started_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
     problem_description = models.TextField()
     service_type = models.CharField(max_length=40, choices=CATEGORY_CHOICES, default='General Service')
     custom_purpose = models.CharField(max_length=120, blank=True, default='')  # user-typed purpose when service_type == 'Custom'
@@ -344,6 +356,8 @@ class DriverAttendance(models.Model):
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='driver_attendances')
     driver = models.ForeignKey(Party, on_delete=models.CASCADE, related_name='attendances')
     date = models.DateField()
+    started_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Present')
     duty = models.ForeignKey(Duty, null=True, blank=True, on_delete=models.SET_NULL, related_name='attendances')
     notes = models.TextField(blank=True, default='')
@@ -355,6 +369,42 @@ class DriverAttendance(models.Model):
             models.UniqueConstraint(fields=['organization', 'driver', 'date'], name='unique_driver_daily_attendance')
         ]
 
+
+
+class MileageLog(models.Model):
+    """A trip is stored once, whether entered from a duty or a profile."""
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE)
+    duty = models.ForeignKey(Duty, null=True, blank=True, on_delete=models.PROTECT, related_name='mileage')
+    driver = models.ForeignKey(Party, null=True, blank=True, on_delete=models.PROTECT)
+    vehicle = models.ForeignKey(Vehicle, null=True, blank=True, on_delete=models.PROTECT)
+    driver_name = models.CharField(max_length=180)
+    vehicle_reg = models.CharField(max_length=64)
+    started_at = models.DateTimeField()
+    ended_at = models.DateTimeField()
+    start_km = models.DecimalField(max_digits=12, decimal_places=2)
+    end_km = models.DecimalField(max_digits=12, decimal_places=2)
+    notes = models.TextField(blank=True)
+    reset_reason = models.CharField(max_length=250, blank=True)
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name='+')
+    approved_at = models.DateTimeField(null=True)
+    rate = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    billed_at = models.DateTimeField(null=True)
+    billed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name='+')
+    billed_amount = models.DecimalField(max_digits=21, decimal_places=2, null=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['organization', 'started_at'])]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(ended_at__gt=models.F('started_at')), name='km_valid_interval'),
+            models.CheckConstraint(condition=models.Q(start_km__gte=0, end_km__gte=models.F('start_km')), name='km_valid_readings'),
+            models.CheckConstraint(condition=models.Q(duty__isnull=False) | models.Q(driver__isnull=False, vehicle__isnull=False), name='km_valid_participants'),
+            models.UniqueConstraint(fields=['organization','vehicle_reg','started_at'], name='km_unique_trip'),
+        ]
+
+    @property
+    def distance(self):
+        return self.end_km - self.start_km
 
 class SparePart(models.Model):
     """Spare Parts & Mobil Inventory (Module 08)."""

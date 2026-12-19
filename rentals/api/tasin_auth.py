@@ -41,6 +41,7 @@ RULES = [
     (r'^tasin-vehicles(/|$)', 'vehicles'),
     (r'^(tasin-drivers|driver-attendance)(/|$)', 'drivers'),
     (r'^(tasin-clients|tasin-invoices)(/|$)', 'clients'),
+    (r'^tasin-duties/\d+/walkin-invoice$', 'clients'),  # same invoice permission as registered customers
     (r'^(tasin-duties|duties)(/|$)', 'duties'),
     (r'^(tasin-expenses|expense-requests)(/|$)', 'expenses'),
     (r'^(tasin-garages|tasin-maintenance|spare-parts)(/|$)', 'maintenance'),

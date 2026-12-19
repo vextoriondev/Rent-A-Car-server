@@ -1,3 +1,4 @@
+from .tasin import MileageLog
 from .base import uid
 from .organizations import Organization, Branch, Membership
 from .parties import Party, Contact, PartyUser, Vehicle

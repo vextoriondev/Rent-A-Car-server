@@ -11,6 +11,7 @@ from django.db import transaction
 
 from . import finance as fin
 from . import fin_events
+from .trips import stamp
 from .audit import audit
 from ..models import AccountTransaction, Duty, Organization, PartyLedgerEntry, TasinInvoice, TasinInvoiceItem, TasinInvoicePayment
 
@@ -93,7 +94,11 @@ def create(org, client, user, payload, number_for, key=''):
                                           issue_date=payload.issue_date, due_date=payload.due_date, discount=payload.discount, tax=payload.tax,
                                           subtotal=subtotal, total_amount=total, notes=payload.notes or '', status='Sent')
         for d in duties:
-            TasinInvoiceItem.objects.create(invoice=inv, duty=d, description=f'Trip on {d.date}: {d.vehicle_reg} ({d.pickup_location} → {d.destination})',
+            start = stamp(d.started_at) or f'{d.date} {d.start_time}'
+            end = stamp(d.ended_at) or d.end_time
+            period = f'{start} to {end}' if end else start
+            desc = f'Trip on {period}: {d.vehicle_reg} / {d.driver_name} / {d.owner_name} / {d.pickup_location} → {d.destination}'
+            TasinInvoiceItem.objects.create(invoice=inv, duty=d, description=desc[:255],
                                             quantity=1, unit_price=d.total_amount, total_price=d.total_amount)
             d.is_invoiced, d.invoice = True, inv
             d.save(update_fields=['is_invoiced', 'invoice'])
