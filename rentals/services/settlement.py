@@ -158,6 +158,8 @@ def close_settlement(org,user,settlement_id):
     _freeze(s,period)
     s.state=Settlement.State.CLOSED;s.closed_by=user;s.closed_at=now;s.save()
     audit(org,user,'settlement.close','settlement',s.pk,before={'state':'approved'},after={'state':'closed','version':s.version,'period_id':period.pk})
+    from .fin_events import settlement
+    settlement(org, period, s.version, user)
     suffix='' if s.version==1 else f':v{s.version}'
     parties=period_parties(period)
     for side in('owner','customer','driver'):
@@ -176,6 +178,8 @@ def reopen_settlement(org,user,settlement_id,reason):
     s.state=Settlement.State.REOPENED;s.version+=1;s.reopened_by=user;s.reopened_at=timezone.now();s.reopen_reason=reason.strip()[:240]
     s.approved_by=None;s.approved_at=None;s.statement_hash='';s.save()
     audit(org,user,'settlement.reopen','settlement',s.pk,before={'state':'closed'},after={'state':'reopened','version':s.version},reason=reason)
+    from .fin_events import settlement
+    settlement(org, period, s.version - 1, user, reopened=True)
     return s
 
 def close_period(org,user,period_id):

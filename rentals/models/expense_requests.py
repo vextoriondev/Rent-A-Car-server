@@ -22,6 +22,8 @@ class ExpenseRequest(models.Model):
     note = models.TextField(blank=True, default='')
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     vehicle_reg = models.CharField(max_length=64, blank=True, default='')
+    recipient_phone = models.CharField(max_length=32, blank=True, db_default='', default='')
+    recipient_email = models.CharField(max_length=254, blank=True, db_default='', default='')
     paid_to = models.CharField(max_length=180, blank=True, default='')
     payment_method = models.CharField(max_length=40, default='Cash')
     account = models.ForeignKey(FinancialAccount, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')

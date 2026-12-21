@@ -24,7 +24,7 @@ class NotifySettings(models.Model):
     client_contact = models.CharField(max_length=40, blank=True, default='')
     vendor_contact = models.CharField(max_length=40, blank=True, default='')
     channels = models.JSONField(default=dict, blank=True)      # {"driver": {"sms": true, "email": true}, ...}; a missing key means on
-    categories = models.JSONField(default=dict, blank=True)    # {"fuel": true, "custom": true, "reversal": true, "noncash": false}
+    categories = models.JSONField(default=dict, blank=True)    # {"fuel": true, "custom": true, "reversal": true, "noncash": true}
     masking_required = models.BooleanField(default=False)      # when on, nothing is sent without an approved Sender ID (no silent non-masking fallback)
     sender_id_approved = models.BooleanField(default=False)    # the admin attests Alpha approved the Sender ID; the API cannot verify it
     content_id = models.CharField(max_length=40, blank=True, default='')
@@ -127,6 +127,8 @@ class FinancialNotification(models.Model):
     retryable = models.BooleanField(default=False)             # only a definite provider refusal may be retried by hand
     provider = models.CharField(max_length=12, blank=True, default='')
     provider_id = models.CharField(max_length=120, blank=True, default='')
+    retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    provider_code = models.CharField(max_length=40, blank=True, db_default='', default='')
     provider_response = models.TextField(blank=True, default='')             # secrets redacted
     delivery_raw = models.CharField(max_length=60, blank=True, default='')
     claim_token = models.CharField(max_length=36, blank=True, default='')

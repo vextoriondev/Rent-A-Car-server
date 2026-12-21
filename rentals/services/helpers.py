@@ -79,6 +79,12 @@ def period_parties(period):
     return {'customer':by_kind.get('customer_rent') or (period.agreement.customer if period.agreement_id else None),'owner':by_kind.get('owner_rent'),'driver':by_kind.get('driver_salary')}  # a side is None when the agreement has none (vehicle only, or a driver agreement)
 
 def notice(org,event_key,party,event_type,payload):
+    # The financial outbox owns both channels in test and live modes.
+    if event_type in ('settlement_closed', 'expense_posted', 'payment_recorded', 'rent_issued'):
+        from . import sms_alpha
+        from django.conf import settings
+        if settings.NOTIFY_ORG_ID or sms_alpha.get_config(org).mode != 'disabled':
+            return
     if party is None:return
     outbox,created=NotificationOutbox.objects.get_or_create(organization=org,event_key=event_key,recipient=party,defaults={'event_type':event_type,'payload':payload})
     if created:

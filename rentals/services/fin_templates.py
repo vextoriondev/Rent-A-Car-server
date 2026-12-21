@@ -6,41 +6,40 @@ from .sms_alpha import render, sms_stats
 PLACEHOLDERS = ('party_name', 'party_role', 'title', 'amount', 'action', 'direction_label', 'reference', 'original_reference',
                 'period', 'invoice_number', 'vehicle', 'method', 'date', 'balance', 'balance_label', 'breakdown', 'deducted', 'contact')
 
-_TAIL = ' Ref: {reference}.[ Help: {contact}.]'
-_BILL = ' Ref: {reference}.[ Billing: {contact}.]'
+_TAIL = ' {date}. Ref: {reference}.'
 
 DEFAULTS = {
     # key: (label, role, sms, email subject, email intro)
     'driver.salary': ('Driver salary payment', 'driver',
-        'TASIN: Dear {party_name}, salary Tk {amount} paid[ for {period}].[ Deducted Tk {deducted}.][ {balance_label} Tk {balance}.]' + _TAIL,
-        'Salary payment Tk {amount} - {reference}', 'A salary payment has been recorded for you.'),
-    'driver.advance': ('Driver advance payment', 'driver', 'TASIN: Dear {party_name}, advance Tk {amount} paid.' + _TAIL,
-        'Advance payment Tk {amount} - {reference}', 'An advance has been paid to you.'),
-    'driver.fuel': ('Driver fuel/gas money', 'driver', 'TASIN: Dear {party_name}, fuel/gas payment Tk {amount} completed.[ Vehicle: {vehicle}.]' + _TAIL,
-        'Fuel/gas payment Tk {amount} - {reference}', 'A fuel/gas payment has been made to you.'),
-    'driver.paid': ('Driver other payment', 'driver', 'TASIN: Dear {party_name}, Tk {amount} paid to you.[ {balance_label} Tk {balance}.]' + _TAIL,
-        'Payment Tk {amount} - {reference}', 'A payment to you has been recorded.'),
-    'owner.paid': ('Owner payment', 'owner', 'TASIN: Dear {party_name}, Tk {amount} paid[ for {period}].[ {balance_label} Tk {balance}.]' + _TAIL,
-        'Owner payment Tk {amount} - {reference}', 'A payment to you has been recorded.'),
+        'Tasin Enterprise: Salary BDT {amount} paid to you[ for {period}].[ Deducted BDT {deducted}.][ {balance_label} BDT {balance}.]' + _TAIL,
+        'Salary payment BDT {amount} - {reference}', 'A salary payment has been recorded for you.'),
+    'driver.advance': ('Driver advance payment', 'driver', 'Tasin Enterprise: Advance BDT {amount} paid to you.' + _TAIL,
+        'Advance payment BDT {amount} - {reference}', 'An advance has been paid to you.'),
+    'driver.fuel': ('Driver fuel/gas money', 'driver', 'Tasin Enterprise: Fuel/gas BDT {amount} paid to you.[ Vehicle: {vehicle}.]' + _TAIL,
+        'Fuel/gas payment BDT {amount} - {reference}', 'A fuel/gas payment has been made to you.'),
+    'driver.paid': ('Driver other payment', 'driver', 'Tasin Enterprise: {title}: BDT {amount} paid to you.[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Payment BDT {amount} - {reference}', 'A payment to you has been recorded.'),
+    'owner.paid': ('Owner payment', 'owner', 'Tasin Enterprise: {title}: BDT {amount} paid to you.[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Owner payment BDT {amount} - {reference}', 'A payment to you has been recorded.'),
     'client.received': ('Client payment received', 'client',
-        'TASIN: Dear {party_name}, Tk {amount} received[ for invoice {invoice_number}].[ {balance_label} Tk {balance}.]' + _BILL,
-        'Payment received Tk {amount} - {reference}', 'We have received your payment. Thank you.'),
-    'client.paid': ('Money paid to client', 'client', 'TASIN: Dear {party_name}, Tk {amount} paid to you.' + _BILL,
-        'Payment to you Tk {amount} - {reference}', 'A payment from us to you has been recorded.'),
-    'vendor.paid': ('Garage/vendor payment', 'vendor', 'TASIN: Dear {party_name}, Tk {amount} paid to you.[ {balance_label} Tk {balance}.]' + _TAIL,
-        'Payment Tk {amount} - {reference}', 'A payment to your business has been recorded.'),
-    'party.received': ('Money received from a driver/owner/vendor', '', 'TASIN: Dear {party_name}, Tk {amount} received from you.[ {balance_label} Tk {balance}.]' + _TAIL,
-        'Money received Tk {amount} - {reference}', 'We have recorded money received from you.'),
-    'party.combined': ('Combined payment', '', 'TASIN: Dear {party_name}, Tk {amount} {action}. {breakdown}.' + _TAIL,
-        'Combined payment Tk {amount} - {reference}', 'One combined transaction has been recorded.'),
-    'party.noncash': ('Non-cash posting (no money moved)', '', 'TASIN: Dear {party_name}, {title}: Tk {amount}. No money was transferred.[ {balance_label} Tk {balance}.]' + _TAIL,
-        '{title} Tk {amount} (no money transferred) - {reference}', 'An accounting entry was recorded on your account. No money was transferred.'),
+        'Tasin Enterprise: Payment received from you: BDT {amount}[ for invoice {invoice_number}].[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Payment received BDT {amount} - {reference}', 'We have received your payment. Thank you.'),
+    'client.paid': ('Money paid to client', 'client', 'Tasin Enterprise: {title}: BDT {amount} paid to you.' + _TAIL,
+        'Payment to you BDT {amount} - {reference}', 'A payment from us to you has been recorded.'),
+    'vendor.paid': ('Garage/vendor payment', 'vendor', 'Tasin Enterprise: {title}: BDT {amount} paid to you.[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Payment BDT {amount} - {reference}', 'A payment to your business has been recorded.'),
+    'party.received': ('Money received from a driver/owner/vendor', '', 'Tasin Enterprise: {title}: BDT {amount} received from you.[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Money received BDT {amount} - {reference}', 'We have recorded money received from you.'),
+    'party.combined': ('Combined payment', '', 'Tasin Enterprise: BDT {amount} {action}. {breakdown}.' + _TAIL,
+        'Combined payment BDT {amount} - {reference}', 'One combined transaction has been recorded.'),
+    'party.noncash': ('Non-cash posting (no money moved)', '', 'Tasin Enterprise: {title}: BDT {amount}. No money was transferred.[ {balance_label} BDT {balance}.]' + _TAIL,
+        '{title} BDT {amount} (no money transferred) - {reference}', 'An accounting entry was recorded on your account. No money was transferred.'),
     'party.reversal': ('Reversal / correction', '',
-        'TASIN: Dear {party_name}, transaction[ {original_reference}] for Tk {amount} has been reversed. New ref: {reference}.[ Contact: {contact}.]',
-        'Reversal of Tk {amount} - {reference}', 'A previously recorded transaction has been reversed. This is a correction, not a payment.'),
+        'Tasin Enterprise: {title}. Transaction[ {original_reference}] for BDT {amount} has been reversed.' + _TAIL,
+        'Reversal of BDT {amount} - {reference}', 'A previously recorded transaction has been reversed. This is a correction, not a payment.'),
     'admin.alert': ('Admin financial alert', 'admin',
-        'TASIN: {title}.[ {party_role}: {party_name}.] {direction_label}: Tk {amount}.[ {breakdown}.] Ref: {reference}.',
-        'Admin: {title} Tk {amount} - {reference}', 'A financial transaction was recorded.'),
+        'Tasin Enterprise: {title}.[ {party_role}: {party_name}.] {direction_label}: BDT {amount}.[ {breakdown}.]' + _TAIL,
+        'Admin: {title} BDT {amount} - {reference}', 'A financial transaction was recorded.'),
 }
 
 DEMO = {'party_name': 'Karim Mia', 'party_role': 'Driver', 'title': 'Salary payment', 'amount': '18,000', 'action': 'paid', 'direction_label': 'Paid',
@@ -50,10 +49,7 @@ DEMO = {'party_name': 'Karim Mia', 'party_role': 'Driver', 'title': 'Salary paym
 
 
 def tk(value) -> str:
-    """22000.00 -> 22,000 ; 1250.50 -> 1,250.50 (Decimal only, no float)."""
-    d = Decimal(value).quantize(Decimal('0.01'))
-    s = f'{d:,.2f}'
-    return s[:-3] if s.endswith('.00') else s
+    return f'{Decimal(value):,.2f}'
 
 
 def unknown(text: str) -> list:
@@ -78,7 +74,7 @@ def preview(key, sms='', subject='', intro='') -> dict:
     if role:
         values['party_role'] = role.title()
     text = render(s, values)
-    rows = [('Transaction reference', values['reference']), ('Date', values['date']), ('Amount', f"Tk {values['amount']}")]
+    rows = [('Transaction reference', values['reference']), ('Date', values['date']), ('Amount', f"BDT {values['amount']}")]
     return {'text': text, **sms_stats(text), 'unknown': sorted(set(unknown(s) + unknown(su) + unknown(it))), 'subject': render(su, values),
             'html': email_html('TASIN ENTERPRISE', {}, render(su, values), values['party_name'], render(it, values), rows,
                                [('Salary', '18,000'), ('Fuel/Gas', '2,500')], '20,500', 'Help: ' + values['contact'], True)}
@@ -91,7 +87,7 @@ def email_html(company, company_info, heading, recipient, intro, rows, lines, to
     table = ''.join(f'<tr><td style="{cell}color:#64748b">{e(k)}</td><td style="{cell}text-align:right">{e(v)}</td></tr>' for k, v in rows if v)
     items = ''
     if lines:
-        body = ''.join(f'<tr><td style="{cell}">{e(k)}</td><td style="{cell}text-align:right">Tk {e(v)}</td></tr>' for k, v in lines)
+        body = ''.join(f'<tr><td style="{cell}">{e(k)}</td><td style="{cell}text-align:right">BDT {e(v)}</td></tr>' for k, v in lines)
         items = f'<h3 style="font-size:14px;margin:18px 0 6px">Breakdown</h3><table role="presentation" width="100%" cellspacing="0">{body}</table>'
     footer = ' · '.join(e(v) for v in (company_info.get('address'), company_info.get('phone'), company_info.get('email')) if v)
     banner = '<div style="background:#fef3c7;color:#92400e;padding:8px 20px;font-size:12px">TEST NOTIFICATION - not a real financial receipt.</div>' if is_test else ''
@@ -103,7 +99,7 @@ def email_html(company, company_info, heading, recipient, intro, rows, lines, to
             f'<tr><td>{banner}</td></tr><tr><td style="padding:20px"><h2 style="font-size:17px;margin:0 0 12px">{e(heading)}</h2>'
             f'<p style="font-size:14px">Dear {e(recipient)},</p><p style="font-size:14px">{e(intro)}</p>'
             f'<table role="presentation" width="100%" cellspacing="0">{table}</table>{items}'
-            + (f'<p style="font-size:16px;font-weight:bold;text-align:right">Total: Tk {e(total)}</p>' if total else '')
+            + (f'<p style="font-size:16px;font-weight:bold;text-align:right">Total: BDT {e(total)}</p>' if total else '')
             + (f'<p style="font-size:14px">{e(contact_line)}</p>' if contact_line else '')
             + f'</td></tr><tr><td style="background:#f8fafc;color:#64748b;padding:12px 20px;font-size:12px">{e(company)}'
             + (f'<br>{footer}' if footer else '') + '</td></tr></table></td></tr></table></body></html>')

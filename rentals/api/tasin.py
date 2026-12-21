@@ -158,6 +158,7 @@ class VehiclePaperIn(Schema):
     document_url: str = ''
 
 class DriverIn(Schema):
+    email: str = ''
     name: str
     phone: str
     alt_mobile: str = ''
@@ -229,6 +230,8 @@ class MaintenanceIn(Schema):
     status: Literal['Pending', 'In Progress', 'Completed', 'Delivered'] = 'Pending'
 
 class ExpenseInCustom(Schema):
+    recipient_phone: str = Field('', max_length=32)
+    recipient_email: str = Field('', max_length=254)
     date: Date
     category: str
     title: str
@@ -850,6 +853,7 @@ def list_drivers(request, org_id: int):
             'driverId': f'DRV-{d.pk:03d}',
             'name': d.name,
             'mobile': d.phone,
+            'email': d.email,
             'altMobile': det.alt_mobile if det else '',
             'nid': det.nid if det else (d.nid_number or ''),
             'presentAddress': det.present_address if det else '',
@@ -874,6 +878,7 @@ def list_drivers(request, org_id: int):
 
 @router.post('/orgs/{org_id}/tasin-drivers')
 def create_driver(request, org_id: int, payload: DriverIn):
+    _check_email(payload.email)
     org = _get_org(request, org_id)
     veh = Vehicle.objects.filter(pk=payload.assigned_vehicle_id, organization=org).first() if payload.assigned_vehicle_id else None
     if payload.assigned_vehicle_id and not veh:
@@ -884,6 +889,7 @@ def create_driver(request, org_id: int, payload: DriverIn):
             kind=Party.Kind.DRIVER,
             name=payload.name.strip(),
             phone=payload.phone.strip(),
+            email=payload.email.strip(),
             nid_number=payload.nid.strip(),
             driving_licence_number=payload.license_no.strip()
         )
@@ -926,6 +932,9 @@ def update_driver(request, org_id: int, driver_id: int, payload: DriverIn):
     sent = payload.model_fields_set   # only fields the client sent are changed; unsent fields keep their saved values
     d.name = payload.name.strip()
     d.phone = payload.phone.strip()
+    if 'email' in sent:
+        _check_email(payload.email)
+        d.email = payload.email.strip()
     if 'nid' in sent: d.nid_number = payload.nid.strip()
     if 'license_no' in sent: d.driving_licence_number = payload.license_no.strip()
     d.save()
@@ -1362,6 +1371,8 @@ def issue_walkin_invoice(request, org_id: int, duty_id: int):
     d.walkin_invoice_at = timezone.now()
     d.walkin_invoice_by = request.user
     d.save()
+    fin_events.posting(org, f'walkin:{d.pk}', 'walkin_invoice', 'clients', f'Invoice WI-{d.pk} issued',
+                       d.total_amount, request.user, name=d.client_name, contact=(d.customer_contact, ''), role='client')
     return {'invoice': f'WI-{d.pk}', 'amount': str(d.total_amount)}
 
 
@@ -1462,7 +1473,7 @@ def record_daily_expense(request, org_id: int, payload: ExpenseInCustom, idem: O
     )
       if acct is not None:
           fin.move_balance(acct, -payload.amount)
-      fin_events.daily_expense(org, t, payload.title, _resolve_actor(request, org))
+      fin_events.daily_expense(org, t, payload.title, _resolve_actor(request, org), contact=(payload.recipient_phone, payload.recipient_email))
     return {'id': str(t.pk), 'expenseId': t.transaction_id, 'amount': float(t.amount), 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-expenses/{expense_id}/reverse')
@@ -1480,8 +1491,9 @@ def reverse_daily_expense(request, org_id: int, expense_id: int, payload: Reason
         key = f'expense-rev:{t.pk}'
         if AccountTransaction.objects.filter(organization=org, idempotency_key=key).exists():
             raise fin.FinanceError('already_reversed', 'Already reversed', status=409)
-        fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
+        rev = fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
                               f'Reversal of {t.transaction_id}: {reason}', t.vehicle_reg, 'expense_reversal', key, account=t.from_account)
+        fin_events.expense_reversed(org, t, rev, actor)
         audit(org, actor, 'expense.reverse', 'transaction', t.pk, reason=reason)
     return {'id': str(t.pk), 'success': True}
 
@@ -1514,8 +1526,9 @@ def adjust_daily_expense(request, org_id: int, expense_id: int, payload: Expense
             dup = AccountTransaction.objects.filter(organization=org, reference=payload.reference.strip()).first()
             if dup:
                 raise ApiError(409, f"Transaction with reference '{payload.reference}' already exists ({dup.transaction_id})")
-        fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
+        rev = fin._post_account_txn(org, actor, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
                               f'Reversal of {t.transaction_id}: corrected - {reason}', t.vehicle_reg, 'expense_reversal', rev_key, account=t.from_account)
+        fin_events.expense_reversed(org, t, rev, actor)
         acct = (FinancialAccount.objects.select_for_update().filter(organization=org, name=payload.account_name, is_active=True).first()
                 or t.from_account or fin.resolve_account(org, payload.payment_method))
         new = AccountTransaction.objects.create(
@@ -1524,7 +1537,7 @@ def adjust_daily_expense(request, org_id: int, expense_id: int, payload: Expense
             reference=payload.reference, description=f'{payload.title}: {payload.note}', from_account=acct, created_by=actor if getattr(actor, 'pk', None) else None)
         if acct is not None:
             fin.move_balance(acct, -payload.amount)
-        fin_events.daily_expense(org, new, payload.title, actor)
+        fin_events.daily_expense(org, new, payload.title, actor, contact=(payload.recipient_phone, payload.recipient_email))
         audit(org, actor, 'expense.adjust', 'transaction', t.pk, before={'amount': t.amount, 'category': t.category, 'date': str(t.date)},
               after={'amount': payload.amount, 'category': payload.category, 'date': str(payload.date), 'replacement': new.transaction_id}, reason=reason)
     return {'id': str(new.pk), 'expenseId': new.transaction_id, 'replaces': t.transaction_id, 'amount': float(new.amount), 'success': True}

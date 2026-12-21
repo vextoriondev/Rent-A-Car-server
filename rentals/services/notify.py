@@ -25,10 +25,9 @@ D=NotificationDelivery.State
 class SendResult:
     def __init__(self,sent,provider,message_id='',error=''):self.sent,self.provider,self.message_id,self.error=sent,provider,message_id,error
 
-def send_sms(to,text):
-    """No Bangladesh SMS provider is connected yet (the user will name one); this reports exactly that. Replace the body, keep the contract."""
-    log.info('SMS not sent (no provider connected): to=%s',to)
-    return SendResult(False,'console',error='No SMS provider is connected. No SMS was sent.')
+def send_sms(to, text):
+    """Legacy rows cannot be replayed through an enabled financial channel."""
+    return SendResult(False, 'none', error='No SMS provider enabled for legacy notices. Check Notification Settings.')
 
 def render(outbox,delivery):
     """(subject, text) in the language of the person who reads it: the party's own for their copy, English for the admin's."""
@@ -67,15 +66,21 @@ def summarize(outbox):
     NotificationOutbox.objects.filter(pk=outbox.pk).update(state=state,attempts=max((d.attempts for d in ds),default=outbox.attempts),last_error=err)
 
 def deliver(delivery_id):
-    """Send one delivery. Safe to call twice: only a queued (or stuck sending) row is claimed, under a row lock."""
+    """Send one delivery. Safe to call twice: only a queued row is claimed, under a row lock."""
     with transaction.atomic():
         d=NotificationDelivery.objects.select_for_update(of=('self',)).select_related('outbox__recipient','outbox__organization').filter(pk=delivery_id).first()
-        if not d or d.state not in (D.QUEUED,D.SENDING):return None
+        if not d or d.state != D.QUEUED:return None
         d.state=D.SENDING;d.attempts+=1;d.save(update_fields=['state','attempts','updated_at'])
     title,text=render(d.outbox,d)
-    result=send_email(d.to_address,title,text) if d.channel=='email' else send_sms(d.to_address,text)
+    # Legacy notices must never bypass the workspace or the Gmail sending mode.
+    if settings.NOTIFY_ORG_ID or settings.GMAIL_APP_PASSWORD:
+        result = SendResult(False, 'none', error='Legacy delivery disabled. Use financial notification settings.')
+    else:
+        result=send_email(d.to_address,title,text) if d.channel=='email' else send_sms(d.to_address,text)
     d.state=D.SENT if result.sent else D.FAILED
     d.provider,d.provider_message_id,d.last_error=result.provider,result.message_id,'' if result.sent else result.error
+    if getattr(result, 'uncertain', False):
+        d.last_error = 'Outcome uncertain. Do not resend.'
     d.sent_at=timezone.now() if result.sent else None
     d.save(update_fields=['state','provider','provider_message_id','last_error','sent_at','updated_at'])
     summarize(d.outbox)
@@ -107,16 +112,17 @@ def dispatch(ids):
     transaction.on_commit(go)
 
 def requeue(outbox):
-    """Retry button: failed deliveries (and stuck ones) go back to queued. Sent ones are never sent twice."""
-    ids=list(outbox.deliveries.filter(state__in=[D.FAILED,D.SENDING]).values_list('pk',flat=True))
-    outbox.deliveries.filter(pk__in=ids).update(state=D.QUEUED,last_error='')
+    """Only confirmed failures can be retried."""
+    failed = outbox.deliveries.filter(state=D.FAILED).exclude(last_error__startswith='Outcome uncertain')
+    ids = list(failed.values_list('pk', flat=True))
+    failed.filter(pk__in=ids).update(state=D.QUEUED,last_error='')
     summarize(outbox);dispatch(ids)
     return ids
 
 def sweep(older_than_seconds=300):
-    """Send what is still queued (a crash between commit and send, or `off` mode) and unstick `sending` rows. Run it from cron or a Celery beat."""
+    """Send what is still queued (a crash between commit and send, or `off` mode). Run it from cron or a Celery beat."""
     cutoff=timezone.now()-timedelta(seconds=older_than_seconds)
-    ids=list(NotificationDelivery.objects.filter(state__in=[D.QUEUED,D.SENDING],updated_at__lt=cutoff).values_list('pk',flat=True))
+    ids=list(NotificationDelivery.objects.filter(state=D.QUEUED,updated_at__lt=cutoff).values_list('pk',flat=True))
     deliver_many(ids);return len(ids)
 
 def channels():

@@ -274,7 +274,9 @@ def accrue_salaries(org, user, period, dry_run=False):
                 skipped.append(row)
                 continue
             if not dry_run:
-                ensure_salary_accrual(org, d, period, user)
+                entry, posted = ensure_salary_accrual(org, d, period, user)
+                if posted:
+                    fin_events.earning(org, entry, 'Monthly salary', user)
             created.append(row)
     if created and not dry_run:
         audit(org, user, 'driver.salary.generate', 'organization', org.pk, after={'period': period, 'drivers': len(created)})
@@ -416,14 +418,15 @@ def reverse_salary_payment(org, payment_id, user, reason=''):
         lock_party(org, sp.driver_id)
         for entry in E.objects.filter(organization=org, source_type='salary_payment', source_id=str(sp.pk), reverses__isnull=True).exclude(entry_type=T.REVERSAL):
             reverse_entry(org, entry, user, reason)
+        reversal = None
         for t in AccountTransaction.objects.filter(organization=org, idempotency_key__startswith=f'salpay-txn:{sp.pk}:'):
-            _post_account_txn(org, user, date.today(), 'Income' if t.transaction_type == 'Expense' else 'Expense', f'Reversal: {t.category}',
+            reversal = _post_account_txn(org, user, date.today(), 'Income' if t.transaction_type == 'Expense' else 'Expense', f'Reversal: {t.category}',
                               t.related_person, t.amount, t.payment_method, t.reference, f'Reversal of {t.transaction_id}: {reason}', source='salary_reversal',
                               account=t.from_account if t.transaction_type == 'Expense' else t.to_account)
         sp.status = 'reversed'
         sp.save(update_fields=['status'])
         audit(org, user, 'driver.salary.reverse', 'salary_payment', sp.pk, reason=reason)
-        fin_events.salary_reversed(org, sp, user)
+        fin_events.salary_reversed(org, sp, user, reversal)
     return sp
 
 
@@ -739,7 +742,7 @@ def client_summary(org, client, date_from=None, date_to=None):
 # ─── vehicle payments (receive / make) ─────────────────────────────────────
 
 def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterparty, method='Cash', reference='', description='',
-                     invoice_id=None, party_id=None, key=None):
+                     invoice_id=None, party_id=None, key=None, contact=None):
     """direction 'receive' -> Income, 'make' -> Expense. A receive against an invoice reduces that invoice (and the client receivable once)."""
     amount = money(amount)
     if direction not in ('receive', 'make'):
@@ -769,7 +772,7 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
             if amount > rem:
                 raise FinanceError('exceeds_invoice', f'Payment (৳{amount}) exceeds the invoice balance (৳{rem})')
             count = inv.payments.count() + 1
-            TasinInvoicePayment.objects.create(invoice=inv, payment_id=f'PAY-{inv.invoice_number}-{count:02d}', date=on_date, amount=amount,
+            payment = TasinInvoicePayment.objects.create(invoice=inv, payment_id=f'PAY-{inv.invoice_number}-{count:02d}', date=on_date, amount=amount,
                                                payment_method=method, reference=ref, notes=description)
             inv.paid_amount += amount
             inv.status = 'Paid' if inv.paid_amount >= inv.total_amount else 'Partially Paid'
@@ -782,7 +785,7 @@ def _vehicle_payment(org, user, direction, vehicle, amount, on_date, counterpart
                                 'Customer Collection' if inv else ('Vehicle Payment Received' if direction == 'receive' else 'Vehicle Payment Made'), counterparty, amount, method, ref,
                                 description, vehicle.registration, 'vehicle_payment', f'vehpay:{key}' if key else None)
         audit(org, user, f'vehicle.payment.{direction}', 'vehicle', vehicle.pk, after={'amount': amount, 'reference': ref, 'invoice': invoice_id})
-        fin_events.vehicle_payment(org, txn, direction, vehicle, party, inv, user)
+        fin_events.vehicle_payment(org, txn, direction, vehicle, party, inv, user, contact, payment.pk if inv else None)
     return txn, False
 
 
@@ -811,7 +814,7 @@ def daily_report(org, day):
 
 # ─── custom transaction ─────────────────────────────────────────────────────
 
-def _custom_transaction(org, user, kind, title, amount, on_date, method='Cash', description='', party_name='', vehicle_reg='', reference='', key=None):
+def _custom_transaction(org, user, kind, title, amount, on_date, method='Cash', description='', party_name='', vehicle_reg='', reference='', key=None, contact=None, party_id=None):
     amount = money(amount)
     title = ' '.join((title or '').split())
     if kind not in ('Income', 'Expense'):
@@ -829,10 +832,13 @@ def _custom_transaction(org, user, kind, title, amount, on_date, method='Cash', 
             raise FinanceError('duplicate_reference', f'Reference "{reference}" already exists', status=409)
         if vehicle_reg and not Vehicle.objects.filter(organization=org, registration=vehicle_reg).exists():
             raise FinanceError('vehicle_not_found', 'Related vehicle not found', status=404)
+        party = lock_party(org, party_id) if party_id else None
+        if party:
+            party_name = party.name
         txn = _post_account_txn(org, user, on_date, kind, 'Custom', party_name, amount, method, reference.strip(), description or title, vehicle_reg,
                                 'custom', f'custom:{key}' if key else None, custom_title=title)
         audit(org, user, 'transaction.custom', 'account_transaction', txn.pk, after={'title': title, 'amount': amount, 'type': kind})
-        fin_events.custom_transaction(org, txn, user)
+        fin_events.custom_transaction(org, txn, user, contact, party)
     return txn, False
 
 
@@ -1030,6 +1036,8 @@ def reverse_owner_charge(org, owner_id, entry_id, user, reason):
             raise FinanceError('already_settled', 'This charge was already paid; reverse the owner payment first', status=409)
         rev = reverse_entry(org, e, user, reason)
         audit(org, user, 'owner.charge.reverse', 'party', owner.pk, reason=reason)
+        fin_events.posting(org, f'charge-rev:{e.pk}', 'reversal', 'owners', 'Owner charge reversed',
+                           e.delta, user, owner, original=f'charge:{e.pk}')
     return rev
 
 
@@ -1053,6 +1061,7 @@ def driver_earning(org, driver_id, user, kind, amount, on_date, note='', referen
                                     source_type='driver_earning', source_id=kind)
         if created:
             audit(org, user, 'driver.earning', 'party', driver.pk, after={'kind': kind, 'amount': amount, 'date': str(on_date)})
+            fin_events.earning(org, entry, label, user)
     return entry, not created
 
 
@@ -1071,6 +1080,7 @@ def reverse_driver_earning(org, driver_id, entry_id, user, reason):
             raise FinanceError('already_settled', 'Part of this amount was already paid; reverse the salary payment first', status=409)
         rev = reverse_entry(org, e, user, reason)
         audit(org, user, 'driver.earning.reverse', 'party', driver.pk, reason=reason)
+        fin_events.earning(org, e, DRIVER_EARNING_KINDS.get(e.source_id, 'Earning'), user, reverse=True)
     return rev
 
 
@@ -1193,6 +1203,7 @@ def generate_allowances(org, user, period, driver_id=None, dry_run=False):
                                       source_type='driver_allowance', source_id=mode)
                 L.objects.bulk_create([L(organization=org, driver=d, source_type=st, source_id=sid, period=period, rate=rate, amount=rate, entry=entry) for st, sid in fresh])
                 row['entryId'] = entry.pk
+                fin_events.earning(org, entry, 'Daily allowance', user)
             created.append(row)
     if created and not dry_run:
         audit(org, user, 'driver.allowance.generate', 'organization', org.pk, after={'period': period, 'mode': mode, 'drivers': len(created)})
@@ -1217,4 +1228,5 @@ def reverse_allowance_entry(org, user, entry_id, reason):
         rev = reverse_entry(org, e, user, reason)
         L.objects.filter(entry=e).update(status='reversed')
         audit(org, user, 'driver.allowance.reverse', 'party', driver.pk, reason=reason)
+        fin_events.earning(org, e, 'Daily allowance', user, reverse=True)
     return rev

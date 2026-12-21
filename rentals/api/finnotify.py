@@ -5,6 +5,7 @@ import re
 from datetime import date
 from decimal import Decimal
 from typing import List, Literal, Optional
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
@@ -15,9 +16,9 @@ from ..services import fin_templates as T
 from ..services import finance as fin
 from ..services import finnotify, sms_alpha
 from ..services.audit import audit
-from ..services.email_resend import resend_configured, send_email
+from ..services.email_resend import configured, provider_name, send_email
 from ..services.helpers import fingerprint
-from .tasin_auth import authorize_org, tasin_auth
+from .tasin_auth import authorize_org, tasin_auth, notification_admin
 
 router = Router(auth=tasin_auth)
 BASE = '/orgs/{org_id}/tasin-settings/notify'
@@ -67,14 +68,26 @@ def _view(org):
     out = {_camel(f): getattr(ns, f) for f in FIELDS}
     out['channels'] = {r: {c: finnotify.channel_on(ns, r, c) for c in ('sms', 'email')} for r in CHANNEL_ROLES}
     out['categories'] = {k: finnotify.category_on(ns, k) for k in finnotify.CATEGORY_DEFAULTS}
-    out['emailProvider'] = {'name': 'Resend', 'configured': resend_configured(),
+    out['emailProvider'] = {'name': provider_name(), 'configured': configured(org),
                             'lastTestAt': ns.last_email_test_at.isoformat() if ns.last_email_test_at else None,
                             'lastTestOk': ns.last_email_test_ok, 'lastTestMessage': ns.last_email_test_msg}
     warnings = []
+    if settings.NOTICE_DELIVERY == 'off':
+        warnings.append('Automatic dispatch is paused on this server.')
+    if cfg.mode == 'disabled':
+        warnings.append('Sending is disabled for both channels. Select a sending mode in SMS settings.')
+    elif sms_alpha.effective_mode_for_notify(cfg) == 'disabled':
+        warnings.append('Live delivery is locked. Check server permission and Super Admin confirmation.')
+    if not cfg.enabled:
+        warnings.append('SMS is switched off.')
+    if not ns.email_enabled:
+        warnings.append('Email is switched off.')
     if ns.masking_required and not (cfg.sender_id and ns.sender_id_approved):
         warnings.append('Masking is required but there is no approved Sender ID: no SMS will be sent until Alpha approves it and you confirm it here.')
     if not ns.admin_phone:
-        warnings.append('No Admin financial alert number: Admin SMS are skipped.')
+        warnings.append('Add the administrator phone number to receive SMS alerts.')
+    if not ns.admin_email:
+        warnings.append('Add the administrator email to receive email alerts.')
     out['warnings'] = warnings
     return out
 
@@ -137,10 +150,12 @@ def send_test_email(request, org_id: int):
         raise HttpError(422, 'Switch email notifications on first.')
     if not finnotify.valid_email(ns.test_email):
         raise HttpError(422, 'Save a valid test recipient email first.')
-    if not resend_configured():
-        raise HttpError(422, 'The email provider is not configured on the server (RESEND_API_KEY and EMAIL_FROM_ADDRESS). No email was sent.')
-    last = ns.last_email_test_at
-    if last and (timezone.now() - last).total_seconds() < 30:
+    if not configured(org):
+        raise HttpError(422, 'Email provider not configured. No email was sent.')
+    now = timezone.now()
+    reserved = type(ns).objects.filter(pk=ns.pk, last_email_test_at=ns.last_email_test_at, test_email=ns.test_email, email_enabled=True)
+    if (ns.last_email_test_at and (now - ns.last_email_test_at).total_seconds() < 30) or not reserved.update(
+            last_email_test_at=now, last_email_test_ok=None, last_email_test_msg='Checking delivery…'):
         raise HttpError(429, 'Wait 30 seconds before sending another test email.')
     p = T.preview('admin.alert')
     r = send_email(ns.test_email, '[TEST] ' + p['subject'], '[TEST] This is a test email.\n\n' + p['text'], html=p['html'],
@@ -162,8 +177,10 @@ def overview(request, org_id: int):
     today = N.objects.filter(organization=org, created_at__gte=day)
     by = {(r['status']): r['n'] for r in today.values('status').annotate(n=Count('id'))}
     sms_called = N.objects.filter(organization=org, channel='sms', provider_called_at__isnull=False)
+    info = _view(org)
     return {
-        'sms': sms_alpha.view(cfg), 'email': _view(org)['emailProvider'], 'mode': sms_alpha.effective_mode_for_notify(cfg), 'selectedMode': cfg.mode,
+        'warnings': info['warnings'],
+        'sms': sms_alpha.view(cfg), 'email': info['emailProvider'], 'mode': sms_alpha.effective_mode_for_notify(cfg), 'selectedMode': cfg.mode,
         'today': {'submitted': by.get('submitted', 0) + by.get('delivered', 0), 'failed': by.get('failed', 0),
                   'pending': by.get('pending', 0) + by.get('processing', 0), 'skipped': by.get('skipped', 0), 'unknown': by.get('unknown', 0),
                   'cancelled': by.get('cancelled', 0),
@@ -242,6 +259,7 @@ def _row(n):
             'intended': n.intended, 'destination': n.destination, 'channel': n.channel, 'mode': n.mode, 'templateKey': n.template_key,
             'templateVersion': n.template_version, 'subject': n.subject, 'message': n.message, 'segments': n.segments, 'status': n.status,
             'reason': n.reason, 'attempts': n.attempts, 'retryable': n.retryable and n.status == 'failed', 'providerId': n.provider_id,
+            'provider': n.provider, 'providerCode': n.provider_code, 'retryAt': n.retry_at.isoformat() if n.retry_at else None,
             'deliveryRaw': n.delivery_raw, 'createdAt': n.created_at.isoformat(),
             'submittedAt': n.submitted_at.isoformat() if n.submitted_at else None, 'deliveredAt': n.delivered_at.isoformat() if n.delivered_at else None,
             'initiatedBy': e.created_by.username if e.created_by_id else '',
@@ -304,10 +322,9 @@ def check_notification_delivery(request, org_id: int, nid: int):
 def process_now(request, org_id: int):
     """Send anything still queued (for example after a restart). Safe to press twice: each row can be claimed only once."""
     org = _org(org_id)
-    finnotify.recover_stale()
-    ids = list(N.objects.filter(organization=org, status='pending').values_list('pk', flat=True)[:50])
-    for i in ids:
-        finnotify.process_one(i)
+    finnotify.recover_stale(org=org)
+    ids = list(N.objects.filter(finnotify.due(), organization=org, status='pending').values_list('pk', flat=True)[:50])
+    finnotify.dispatch(ids)
     return {'processed': len(ids)}
 
 
@@ -318,11 +335,10 @@ def notify_status(request, org_id: int, ids: str = ''):
     org = _org(org_id)
     wanted = [int(x) for x in ids.split(',') if x.isdigit()][:20]
     events = FinancialEvent.objects.filter(organization=org, pk__in=wanted).prefetch_related('notifications')
-    try:
-        authorize_org(request.user, org, 'settings', 'view')
-    except Exception:
+    admin = notification_admin(request.user, org)
+    if not admin:
         events = events.filter(created_by=request.user)
-    return [{'eventId': e.pk, 'reference': e.reference, 'title': e.title, 'amount': str(e.amount), 'direction': e.direction,
+    return [{'eventId': e.pk, 'canViewHistory': admin, 'reference': e.reference, 'title': e.title, 'amount': str(e.amount), 'direction': e.direction,
              'notifications': [{'audience': n.audience, 'role': n.role, 'channel': n.channel, 'status': n.status, 'reason': n.reason, 'mode': n.mode}
                                for n in sorted(e.notifications.all(), key=lambda x: (x.audience != 'party', x.channel != 'sms'))]} for e in events]
 

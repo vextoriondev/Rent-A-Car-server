@@ -166,13 +166,16 @@ def reverse_payment(org, invoice_id, payment_pk, user, reason):
         unique = f'invpay-reversal:{payment.pk}'
         if PartyLedgerEntry.objects.filter(organization=org, unique_key=unique).exists():
             raise fin.FinanceError('already_reversed', 'This payment was already reversed', status=409)
-        fin._post_account_txn(org, user, date.today(), 'Expense', 'Reversal: Customer Collection', inv.client_name, payment.amount, payment.payment_method,
+        txn = fin._post_account_txn(org, user, date.today(), 'Expense', 'Reversal: Customer Collection', inv.client_name, payment.amount, payment.payment_method,
                               inv.invoice_number, f'Reversal of {payment.payment_id}: {reason}', source='invoice_reversal', account=payment.account_id)
         _apply(inv, -payment.amount, date.today(), payment.payment_method, payment.account, f'REV {payment.payment_id}', reason)
         fin.post_entry(org, client, fin.A.CLIENT_RECEIVABLE, fin.T.REVERSAL, payment.amount, date.today(), user, unique_key=unique,
                        reference=inv.invoice_number, description=f'Reversal of {payment.payment_id}: {reason}'[:500],
                        source_type='invoice_payment', source_id=str(inv.pk))
         audit(org, user, 'invoice.payment.reverse', 'invoice', inv.pk, reason=reason, after={'amount': payment.amount})
+        fin_events.posting(org, unique, 'reversal', 'clients', f'Payment refunded for {inv.invoice_number}',
+                           payment.amount, user, client, original=f'invpay:{payment.pk}', txn=txn,
+                           balance=fin.balance(client, fin.A.CLIENT_RECEIVABLE), balance_label='Remaining due')
     return inv
 
 
@@ -201,4 +204,6 @@ def void(org, invoice_id, user, reason):
         inv.save(update_fields=['status', 'notes', 'updated_at'])
         Duty.objects.filter(organization=org, invoice=inv).update(is_invoiced=False, invoice=None)
         audit(org, user, 'invoice.void', 'invoice', inv.pk, reason=reason, before={'total': inv.total_amount})
+        fin_events.posting(org, f'invoice-void:{inv.pk}', 'reversal', 'clients', f'Invoice {inv.invoice_number} cancelled',
+                           inv.total_amount, user, client, original=f'invoice:{inv.pk}')
     return inv

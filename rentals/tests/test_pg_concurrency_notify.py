@@ -70,6 +70,20 @@ class NotifyConcurrencyTests(TransactionTestCase):
             for i in range(n):
                 fin.issue_advance(self.org, self.driver, self.user, Decimal('10'), timezone.localdate(), key=f'q{i}')
 
+    def test_worker_cycles_on_committed_records(self):
+        from django.core.management import call_command
+        from ..management.commands import process_notifications as worker
+        self.queue(1)
+        # Scope the clock patch to the command so the simulated transports still run normally.
+        with mock.patch.object(worker, 'time') as clock, \
+                mock.patch.object(finnotify, 'check_pending_deliveries', return_value=0) as reports, \
+                self.assertRaises(KeyboardInterrupt):
+            clock.sleep.side_effect = [None, KeyboardInterrupt]
+            call_command('process_notifications', loop=True, org=self.org.pk)
+        self.assertEqual(reports.call_count, 2)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(N.objects.filter(status='submitted', attempts=1).count(), 4)
+
     def test_only_one_of_many_claims_wins(self):
         self.queue(1)
         pk = N.objects.filter(channel='sms').first().pk

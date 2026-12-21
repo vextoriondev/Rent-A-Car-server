@@ -1,11 +1,18 @@
 from django.core.management.base import BaseCommand, CommandError
-from rentals.services.email_resend import resend_configured, send_email
+from django.conf import settings
+from rentals.services.email_resend import provider_name, send_email
+
 
 class Command(BaseCommand):
-    help = 'Send one test email through Resend to check the key and sender address.'
-    def add_arguments(self, parser): parser.add_argument('to')
+    help = 'Send one email through the configured provider to verify the sender.'
+
+    def add_arguments(self, parser):
+        parser.add_argument('to')
+
     def handle(self, *args, **opts):
-        if not resend_configured(): raise CommandError('Set RESEND_API_KEY and EMAIL_FROM_ADDRESS first.')
-        r = send_email(opts['to'], 'RentFlow test email', 'If you can read this, Resend email works.')
-        if not r.sent: raise CommandError(r.error)
-        self.stdout.write(self.style.SUCCESS(f'Accepted by Resend, message id {r.message_id}'))
+        if settings.NOTIFY_ORG_ID and opts['to'].casefold() != settings.NOTIFY_ADMIN_EMAIL.casefold():
+            raise CommandError('Use the configured administrator address for this check.')
+        result = send_email(opts['to'], '[TEST] Tasin Enterprise', 'This is a Tasin Enterprise email delivery test.')
+        if not result.sent:
+            raise CommandError(result.error)
+        self.stdout.write(self.style.SUCCESS(f'Accepted by {provider_name()}, message id {result.message_id}'))

@@ -97,6 +97,10 @@ def authorize_org(user, org, module: str, action: str = 'view'):
         raise FinanceError('forbidden', f'You do not have permission to {action} {module.replace("_", " ")}', status=403)
 
 
+def notification_admin(user, org):
+    return is_super_admin(user, org) or Membership.objects.filter(user=user, organization=org, role='admin').exists()
+
+
 class TasinAuth(SessionAuth):
     """Session login (+CSRF) and per-organization RBAC, evaluated before the endpoint runs."""
 
@@ -121,6 +125,8 @@ class TasinAuth(SessionAuth):
                 if not party:
                     raise FinanceError('not_found', 'Record not found', status=404)
                 module = PARTY_MODULE[party.kind]
+            if match.group(2).startswith(('tasin-settings/sms', 'tasin-settings/notify')) and not notification_admin(user, org):
+                raise FinanceError('forbidden', 'Only workspace administrators can manage notifications.', status=403)
             authorize_org(user, org, module, action)
         return user
 

@@ -91,9 +91,17 @@ EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT','10'))
 SMS_LIVE_ALLOWED = os.environ.get('SMS_LIVE_ALLOWED') == '1'   # server-side lock: live SMS to real clients/drivers cannot be switched on from the screen unless this is set
 ALPHA_SMS_API_KEY = os.environ.get('ALPHA_SMS_API_KEY','')   # Alpha SMS key; environment only, never committed. Without it the key can be saved (encrypted) from Settings
 
-# How queued SMS/email notices are sent (rentals/services/notify.py): thread (default, no broker needed) | celery | inline | off. Tests send inline.
+# Financial outbox delivery: worker (Railway), thread (local), inline (tests), off (no dispatch).
 NOTICE_DELIVERY = os.environ.get('NOTICE_DELIVERY') or ('inline' if 'test' in sys.argv else 'thread')
-if 'test' in sys.argv: RESEND_API_KEY = ''   # a test run must never send a real email, whatever .env.local holds
+GMAIL_APP_PASSWORD = os.environ.get('GMAIL_APP_PASSWORD', '').replace(' ', '')
+GMAIL_SMTP_PORT = int(os.environ.get('GMAIL_SMTP_PORT', '465'))
+NOTIFY_ORG_ID = os.environ.get('NOTIFY_ORG_ID', '').strip()
+NOTIFY_ADMIN_PHONE = os.environ.get('NOTIFY_ADMIN_PHONE', '').strip()
+NOTIFY_ADMIN_EMAIL = os.environ.get('NOTIFY_ADMIN_EMAIL', '').strip()
+if 'test' in sys.argv:
+    EMAIL_FROM_ADDRESS = RESEND_API_KEY = ALPHA_SMS_API_KEY = GMAIL_APP_PASSWORD = ''
+    NOTIFY_ORG_ID = NOTIFY_ADMIN_PHONE = NOTIFY_ADMIN_EMAIL = ''
+    SMS_LIVE_ALLOWED = False
 
 
 # ── Files & media (rentals/services/files) ──────────────────────────────────────────────────────────────────────────────

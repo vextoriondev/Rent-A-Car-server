@@ -35,7 +35,10 @@ def issue_period(org,agreement_id,month,user=None):
     if assignment:rows.append((Obligation.Kind.DRIVER,assignment.driver,salary,[('DRIVER_SALARY_EXPENSE',salary,ZERO),('DRIVER_PAYABLE',ZERO,salary,assignment.driver)]))
     for kind,party,amount,lines in rows:
         ob=Obligation.objects.create(period=period,kind=kind,party=party,amount=amount)
-        if amount>0:journal(org,'obligation',ob.pk,lines,period=period,event_date=month)
+        if amount > 0:
+            journal(org,'obligation',ob.pk,lines,period=period,event_date=month)
+            from .fin_events import posting
+            posting(org, f'obligation:{ob.pk}', 'obligation', 'billing', ob.get_kind_display(), amount, user, party)
     notice(org,f'period:{period.pk}:customer',agreement.customer,'rent_issued',{'period_id':period.pk})
     audit(org,user,'period.issue','period',period.pk,after={'agreement_id':agreement.pk,'month':month,'version':version.number})
     return period

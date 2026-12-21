@@ -203,4 +203,7 @@ def bill(request, org_id: int, pk: int, payload: Bill):
     row.billed_amount = (row.distance * row.rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     row.billed_at, row.billed_by = timezone.now(), request.user
     row.save()
+    from ..services import fin_events
+    fin_events.posting(access.org, f'km:{row.pk}', 'mileage_bill', 'drivers', 'Mileage bill',
+                       row.billed_amount, request.user, row.driver, vehicle=row.vehicle_reg)
     return serialize(row)

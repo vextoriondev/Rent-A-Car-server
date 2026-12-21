@@ -86,7 +86,7 @@ def encrypt_key(plain: str) -> str:
 def get_api_key(cfg) -> tuple[str, str]:
     """(key, source) with source 'environment' | 'database' | 'none'. The environment wins."""
     env = (getattr(settings, 'ALPHA_SMS_API_KEY', '') or '').strip()
-    if env:
+    if env and (not settings.NOTIFY_ORG_ID or str(cfg.organization_id) == settings.NOTIFY_ORG_ID):
         return env, 'environment'
     if cfg.api_key_enc:
         try:
@@ -104,7 +104,7 @@ def _scrub(text, key):
 # ── numbers ──────────────────────────────────────────────────────────────────
 def normalize_number(raw: str) -> str:
     """01XXXXXXXXX / 8801XXXXXXXXX / +8801XXXXXXXXX / 008801... -> 8801XXXXXXXXX, or '' when it is not a Bangladesh mobile number."""
-    d = re.sub(r'[\s\-().]', '', raw or '')
+    d = re.sub(r'[\s\-().]', '', (raw or '').translate(str.maketrans('০১২৩৪৫৬৭৮৯', '0123456789')))
     d = d[1:] if d.startswith('+') else d
     if d.startswith('00880'):
         d = d[2:]
@@ -157,8 +157,8 @@ def _call(req, key):
             status, raw = resp.status, resp.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read().decode('utf-8', 'replace')
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        return None, None, '', _scrub(f'Could not reach Alpha SMS: {getattr(e, "reason", e)}', key)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None, None, '', 'Could not reach Alpha SMS. Check the connection.'
     raw = _scrub(raw, key)
     try:
         data = json.loads(raw)
@@ -184,9 +184,9 @@ def _api_error(data, status):
         code = int(data.get('error'))
     except (TypeError, ValueError):
         code = -1
-    if code == 0:
+    if code == 0 and status and 200 <= status < 300:
         return None
-    return code, f'{ERROR_TEXT.get(code, "Alpha rejected the request")} (error {code}): {data.get("msg", "")}'.strip()
+    return code, f'{ERROR_TEXT.get(code, "Alpha rejected the request")} (error {code}, HTTP {status}).'
 
 
 def _failure(data, status, terr=''):
@@ -223,8 +223,7 @@ def _submit(row, cfg, to, key, capped):
             row.state, row.error = SmsLog.State.SKIPPED, f'Request limit ({cap}) reached; nothing was sent.'
             row.save(update_fields=['state', 'error'])
             return row
-    else:
-        SmsConfig.objects.filter(pk=cfg.pk).update(requests_used=F('requests_used') + 1)
+
     row.counted, row.recipient = True, to
     row.save(update_fields=['counted', 'recipient'])
     fields = {'api_key': key, 'msg': row.message, 'to': to}
@@ -239,6 +238,8 @@ def _submit(row, cfg, to, key, capped):
             row.api_error_code = int(data.get('error'))
         except (TypeError, ValueError):
             pass
+    if not err and not (isinstance(data.get('data'), dict) and data['data'].get('request_id')):
+        err = 'Outcome uncertain. Alpha did not return a request ID.'
     if terr:
         err = f'Outcome uncertain, not retried (the SMS may still have been submitted): {terr}'
     if err:
@@ -271,6 +272,10 @@ def send_test(org, user=None) -> SmsLog:
         raise SmsBlocked('limit_reached', f'The {min(cfg.max_requests, HARD_REQUEST_CAP)}-request test limit has been used. No more SMS will be sent.')
     row = SmsLog.objects.create(organization=org, event=EVENT_TEST, recipient_type='test', recipient_name='Test recipient', intended_number=to, mode='test',
                                 message='TASIN ENTERPRISE: Test SMS. If you can read this, the Alpha SMS connection works.')
+    from .finnotify import get_settings
+    ns = get_settings(org)
+    if (ns.masking_required and not cfg.sender_id) or (cfg.sender_id and not ns.sender_id_approved):
+        return _skip(row, 'Confirm an approved Sender ID in notification settings.')
     return _submit(row, cfg, to, key, capped=True)
 
 
@@ -287,23 +292,45 @@ def transmit(key, to, message, sender_id='', content_id='') -> dict:
     # no readable answer (timeout, dropped connection, garbage) means the provider may still have accepted the SMS
     ambiguous = bool(terr) or (bool(err) and not isinstance(data, dict))
     rid = ''
-    if not err and isinstance(data.get('data'), dict):
+    if isinstance(data, dict) and isinstance(data.get('data'), dict):
         rid = str(data['data'].get('request_id') or '')
-    return {'error': err, 'ambiguous': ambiguous, 'request_id': rid, 'raw': raw}
+    code = str(data.get('error', ''))[:12] if isinstance(data, dict) else ''
+    if not err and not rid:
+        err = 'Alpha did not return a request ID.'
+        ambiguous = True
+    limited = status == 429 and not rid and not terr
+    if limited:
+        err = 'Alpha rate limit reached.'
+    return {'error': err, 'ambiguous': not limited and (ambiguous or bool(err and (rid or not code.isdigit() or code == '0' or (status or 0) >= 500))),
+            'temporary': limited, 'code': f'HTTP {status or 0} / {code}', 'request_id': rid, 'raw': raw}
 
 
 def _report_state(raw_status: str) -> str:
-    low = raw_status.lower()
-    if 'deliver' in low and 'undeliver' not in low:
+    low = raw_status.strip().lower()
+    if low in ('delivered', 'delivered to handset'):
         return 'delivered'
-    if any(w in low for w in ('fail', 'reject', 'undeliver', 'error', 'expired', 'block')):
+    if any(w in low for w in ('fail', 'reject', 'undeliver', 'not delivered', 'error', 'expired', 'block')):
         return 'failed'
     if low in ('sent', 'complete', 'completed', 'pending', 'queued', 'processing'):
         return 'sent'    # handed to the carrier; the report does not say it reached the handset
     return 'unknown'
 
 
-def delivery_report(org, request_id):
+def _recipient_status(data, request_id, destination):
+    """Only a matching recipient report can confirm delivery or permit a retry."""
+    if str(data.get('request_id')) != str(request_id):
+        return 'unknown', '', 'The provider report does not match this request.'
+    numbers = data.get('recipients') or []
+    destination = normalize_number(destination)
+    matches = [item for item in numbers if isinstance(item, dict) and destination
+               and normalize_number(str(item.get('number') or '')) == destination]
+    if len(matches) != 1:
+        return 'unknown', '', 'Awaiting a report for this destination.'
+    raw = str(matches[0].get('status') or '')[:60]
+    return _report_state(raw), raw, ''
+
+
+def delivery_report(org, request_id, destination):
     """(state, raw_status, error) from Alpha's Report API. Read-only; not counted as an SMS request."""
     key, _ = get_api_key(get_config(org))
     if not key:
@@ -312,10 +339,7 @@ def delivery_report(org, request_id):
     err = _failure(data, status, terr)
     if err:
         return 'unknown', '', err
-    d = data.get('data') or {}
-    recips = d.get('recipients') or []
-    raw_status = str((recips[0].get('status') if recips else '') or d.get('request_status') or '')[:60]
-    return _report_state(raw_status), raw_status, ''
+    return _recipient_status(data.get('data') or {}, request_id, destination)
 
 
 # ── delivery report (read-only, not counted as an SMS request) ──────────────
@@ -333,10 +357,11 @@ def refresh_delivery(row: SmsLog) -> SmsLog:
         row.error = (row.error + ' | ' if row.error else '') + f'Report: {err}'[:300]
         row.save(update_fields=['delivery_checked_at', 'error'])
         return row
-    d = data.get('data') or {}
-    recips = d.get('recipients') or []
-    raw_status = str((recips[0].get('status') if recips else '') or d.get('request_status') or '')[:60]
-    state = _report_state(raw_status)
+    state, raw_status, reason = _recipient_status(data.get('data') or {}, row.request_id, row.recipient)
+    if reason:
+        row.delivery_checked_at = timezone.now()
+        row.save(update_fields=['delivery_checked_at'])
+        return row
     row.delivery_state, row.delivery_raw = state, raw_status
     row.save(update_fields=['delivery_state', 'delivery_raw', 'delivery_checked_at'])
     return row

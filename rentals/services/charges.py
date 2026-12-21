@@ -97,6 +97,9 @@ def post_charge(org,user,data,key,can_approve=False):
         if bd(amount)>=threshold and not can_approve:raise DomainError('charges_of_threshold_or_more_need_approval', threshold=threshold)
     elif amount is None:raise DomainError('an_amount_is_required')
     charge=_post(org,user,period,side,kind,direction,bd(amount),data.get('description',''),data.get('reference',''),quantity=quantity,unit_rate=unit_rate)
+    from .fin_events import posting
+    posting(org, f'adjustment:{charge.pk}', 'adjustment', 'billing', f"{kind.replace('_', ' ').title()} ({direction})",
+            charge.amount, user, charge.party)
     remember(org,'charge',key,data,charge)
     return charge
 

@@ -38,6 +38,7 @@ def _clean(org, data):
             raise fin.FinanceError('account_not_found', 'Financial account not found')
     return {'expense_date': data['date'], 'category': data['category'].strip(), 'title': data['title'].strip(), 'note': (data.get('note') or '').strip(),
             'amount': amount, 'vehicle_reg': reg, 'paid_to': (data.get('paid_to') or '').strip(), 'payment_method': data.get('payment_method') or 'Cash',
+            'recipient_phone': (data.get('recipient_phone') or '').strip(), 'recipient_email': (data.get('recipient_email') or '').strip(),
             'account': account, 'reference': (data.get('reference') or '').strip()}
 
 
@@ -165,7 +166,7 @@ def _post(org, user, req, key, account=None):
         related_person=req.paid_to, vehicle_reg=req.vehicle_reg, amount=req.amount, payment_method=req.payment_method, reference=req.reference,
         description=f'{req.title}: {req.note}', from_account=acct, source='expense_request', created_by=user if getattr(user, 'pk', None) else None)
     fin.move_balance(acct, -req.amount)
-    fin_events.daily_expense(org, t, req.title, user)
+    fin_events.daily_expense(org, t, req.title, user, (req.recipient_phone, req.recipient_email))
     return t, acct
 
 
@@ -198,8 +199,9 @@ def _undo_txn(org, user, req, reason):
     key = f'expreq-rev:{req.pk}:{t.pk}'
     if AccountTransaction.objects.filter(organization=org, idempotency_key=key).exists():
         raise fin.FinanceError('already_reversed', 'Already reversed', status=409)
-    fin._post_account_txn(org, user, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
+    rev = fin._post_account_txn(org, user, date.today(), 'Income', f'Reversal: {t.category}', t.related_person, t.amount, t.payment_method, t.reference,
                           f'Reversal of {t.transaction_id}: {reason}', t.vehicle_reg, 'expense_reversal', key, account=t.from_account)
+    fin_events.expense_reversed(org, t, rev, user)
 
 
 def reverse(org, user, pk, reason):
@@ -241,6 +243,7 @@ def adjust(org, user, pk, data, reason):
 def as_dict(req, with_events=False):
     d = {'id': req.pk, 'requestNo': req.request_no, 'date': req.expense_date.isoformat(), 'category': req.category, 'title': req.title, 'note': req.note,
          'amount': fin.S(req.amount), 'vehicleReg': req.vehicle_reg, 'paidTo': req.paid_to, 'paymentMethod': req.payment_method,
+         'recipientPhone': req.recipient_phone, 'recipientEmail': req.recipient_email,
          'accountId': req.account_id, 'account': req.account.name if req.account_id else '', 'reference': req.reference, 'status': req.status,
          'statusLabel': req.get_status_display(), 'requestedBy': req.requested_by.get_username() if req.requested_by_id else '',
          'submittedAt': req.submitted_at.isoformat() if req.submitted_at else None, 'approvedBy': req.decided_by.get_username() if req.decided_by_id and req.status != S.REJECTED else '',

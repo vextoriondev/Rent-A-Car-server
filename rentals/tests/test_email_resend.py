@@ -15,7 +15,7 @@ class ResendTests(SimpleTestCase):
     @override_settings(RESEND_API_KEY='', EMAIL_FROM_ADDRESS='')
     def test_unconfigured_never_reports_sent(self):
         r = er.send_email('x@y.com', 's', 't')
-        self.assertFalse(r.sent); self.assertEqual(r.provider, 'console')
+        self.assertFalse(r.sent); self.assertEqual(r.provider, 'none')
 
     @override_settings(**CONF)
     def test_success_sends_expected_request(self):

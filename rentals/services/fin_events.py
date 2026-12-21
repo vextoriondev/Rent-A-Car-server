@@ -1,13 +1,28 @@
 """What each existing financial operation *means* for notifications. Called by the financial services, inside their transaction.
 Amounts and balances are read from the records just posted; nothing here calculates or changes money."""
 from decimal import Decimal
+from functools import wraps
+import logging
+from django.db import transaction
 from django.db.models import Sum
 from ..models import AccountTransaction, GarageLedgerEntry, PartyLedgerEntry as E
-from .finnotify import emit, line
+from .finnotify import emit, line, planning_failed
 
 ZERO = Decimal('0')
 A = E.Account
 FUEL_WORDS = ('petrol', 'diesel', 'octane', 'fuel', 'gas', 'cng', 'lpg')
+
+
+def _safe(builder):
+    @wraps(builder)
+    def record(*args, **kwargs):
+        try:
+            with transaction.atomic():
+                return builder(*args, **kwargs)
+        except Exception:
+            planning_failed()
+            logging.getLogger(__name__).exception('Notification preparation failed for %s', builder.__name__)
+    return record
 
 
 def _bal(party, account):
@@ -24,6 +39,7 @@ def _txn(org, key):
 
 
 # ── driver ───────────────────────────────────────────────────────────────────
+@_safe
 def salary_settled(org, sp, user):
     fuel_cash_out = sp.fuel_gas_settled if sp.fuel_gas_mode == 'cash' and sp.fuel_gas_account == A.DRIVER_FUEL_REIMB else ZERO
     fuel_cash_in = sp.fuel_gas_settled if sp.fuel_gas_mode == 'cash' and sp.fuel_gas_account == A.DRIVER_FUEL_GAS else ZERO
@@ -58,18 +74,20 @@ def salary_settled(org, sp, user):
          txn_reference=_txn(org, f'salpay-txn:{sp.pk}:salary') or _txn(org, f'salpay-txn:{sp.pk}:fuelcash'))
 
 
-def salary_reversed(org, sp, user):
+@_safe
+def salary_reversed(org, sp, user, rev=None):
     fuel_cash = sp.fuel_gas_settled if sp.fuel_gas_mode == 'cash' else ZERO
-    amount = sp.amount_paid or fuel_cash or (sp.advance_adjusted + sp.fuel_gas_settled)
+    amount = sp.amount_paid + (fuel_cash if sp.fuel_gas_account == A.DRIVER_FUEL_REIMB else ZERO)
+    amount = amount or fuel_cash or (sp.advance_adjusted + sp.fuel_gas_settled)
     if not amount:
         return
-    rev = AccountTransaction.objects.filter(organization=org, source='salary_reversal', description__startswith='Reversal of ',
-                                            related_person=sp.driver.name).order_by('-id').first()
+
     emit(org, key=f'salary-rev:{sp.pk}', original_key=f'salary:{sp.pk}', kind='reversal', module='drivers', title='Salary payment reversal',
          direction='reversed', amount=amount, role='driver', party=sp.driver, flags=['reversal'], user=user, method=sp.payment_method,
          txn_reference=rev.transaction_id if rev else None)
 
 
+@_safe
 def driver_issue(org, entry, user, kind, txn=None, vehicle=None):
     """Advance, or fuel/gas money. `company_owes` fuel is only a payable (the driver paid from their own pocket): no cash moved."""
     d = entry.party
@@ -90,6 +108,7 @@ def driver_issue(org, entry, user, kind, txn=None, vehicle=None):
              user=user, lines=[line('Fuel/Gas reimbursement due', entry.delta, False)])
 
 
+@_safe
 def issue_reversed(org, entry, user, txn=None):
     cash = entry.account in (A.DRIVER_ADVANCE, A.DRIVER_FUEL_GAS)
     emit(org, key=f'issue-rev:{entry.pk}', original_key=f'issue:{entry.pk}', kind='reversal', module='drivers',
@@ -97,6 +116,7 @@ def issue_reversed(org, entry, user, txn=None):
          role='driver', party=entry.party, flags=['reversal'] + ([] if cash else ['noncash']), user=user, txn_reference=txn.transaction_id if txn else None)
 
 
+@_safe
 def driver_payout(org, entry, txn, user):
     amount = -entry.delta
     emit(org, key=f'payout:{entry.pk}', kind='driver_payout', module='drivers', title='Salary payout', direction='paid', amount=amount, role='driver',
@@ -105,6 +125,7 @@ def driver_payout(org, entry, txn, user):
 
 
 # ── owner / client ───────────────────────────────────────────────────────────
+@_safe
 def ledger_payment(org, entry, party, kind, balance, txn, user, vehicle=None):
     amount = -entry.delta
     owner = kind == 'owner'
@@ -115,6 +136,7 @@ def ledger_payment(org, entry, party, kind, balance, txn, user, vehicle=None):
          user=user, txn_reference=txn.transaction_id, lines=[line('Owner payment' if owner else 'Payment received', amount)])
 
 
+@_safe
 def invoice_payment(org, invoice, payment, txn_reference, user=None):
     emit(org, key=f'invpay:{payment.pk}', kind='invoice_payment', module='clients', title='Invoice payment received', direction='received',
          amount=payment.amount, role='client', party=invoice.client, invoice_number=invoice.invoice_number, method=payment.payment_method,
@@ -122,32 +144,38 @@ def invoice_payment(org, invoice, payment, txn_reference, user=None):
          user=user, txn_reference=txn_reference, lines=[line(f'Invoice {invoice.invoice_number}', payment.amount)])
 
 
+@_safe
 def invoice_raised(org, invoice, user=None):
     emit(org, key=f'invoice:{invoice.pk}', kind='invoice_raised', module='clients', title=f'Invoice {invoice.invoice_number} raised',
          direction='noncash', amount=invoice.total_amount, role='client', party=invoice.client, invoice_number=invoice.invoice_number,
          flags=['noncash'], txn_date=invoice.issue_date, balance=_bal(invoice.client, A.CLIENT_RECEIVABLE), balance_label='Remaining due', user=user)
 
 
-def vehicle_payment(org, txn, direction, vehicle, party, invoice, user):
+@_safe
+def vehicle_payment(org, txn, direction, vehicle, party, invoice, user, contact=None, payment_id=None):
     role = {'driver': 'driver', 'owner': 'owner', 'customer': 'client'}.get(party.kind, '') if party else ''
     balance, label = None, ''
     if invoice:
         party, role = invoice.client, 'client'
         balance, label = _bal(party, A.CLIENT_RECEIVABLE), 'Remaining due'
-    emit(org, key=f'vehpay:{txn.pk}', kind='vehicle_payment', module='accounts',
+    if not party and (txn.related_person or (contact and any(contact))):
+        role = 'client' if direction == 'receive' else 'vendor'
+    emit(org, contact=contact, key=f'invpay:{payment_id}' if payment_id else f'vehpay:{txn.pk}', kind='vehicle_payment', module='accounts',
          title='Vehicle payment received' if direction == 'receive' else 'Vehicle payment made',
          direction=('received' if direction == 'receive' else 'paid') if role else ('received' if direction == 'receive' else 'expense'),
-         amount=txn.amount, role=role, party=party if role else None, party_name='' if role else txn.related_person, vehicle_reg=vehicle.registration,
+         amount=txn.amount, role=role, party=party if role else None, party_name='' if party else txn.related_person, vehicle_reg=vehicle.registration,
          invoice_number=invoice.invoice_number if invoice else '', method=txn.payment_method, txn_date=txn.date, source_reference=txn.reference,
          balance=balance, balance_label=label, user=user, txn_reference=txn.transaction_id, lines=[line('Vehicle payment', txn.amount)])
 
 
+@_safe
 def owner_charge(org, entry, user):
     emit(org, key=f'charge:{entry.pk}', kind='owner_charge', module='owners', title='Extra amount added to your payable', direction='noncash',
          amount=entry.delta, role='owner', party=entry.party, flags=['noncash'], vehicle_reg=entry.vehicle.registration if entry.vehicle_id else '',
          txn_date=entry.date, source_reference=entry.reference, balance=_bal(entry.party, A.OWNER_PAYABLE), balance_label='Total payable to you', user=user)
 
 
+@_safe
 def rent_accrued(org, acc, user):
     from datetime import date
     emit(org, key=f'rent:{acc.pk}', kind='rent_accrual', module='owners', title='Monthly rent recorded as payable', direction='noncash',
@@ -155,6 +183,7 @@ def rent_accrued(org, acc, user):
          period=date.fromisoformat(f'{acc.period}-01').strftime('%b %Y'), balance=_bal(acc.owner, A.OWNER_PAYABLE), balance_label='Total payable to you', user=user)
 
 
+@_safe
 def rent_reversed(org, acc, user):
     emit(org, key=f'rent-rev:{acc.pk}', original_key=f'rent:{acc.pk}', kind='reversal', module='owners', title='Rent accrual reversal',
          direction='reversed', amount=acc.amount, role='owner', party=acc.owner, flags=['reversal', 'noncash'], vehicle_reg=acc.vehicle.registration, user=user)
@@ -165,6 +194,7 @@ def _gbal(garage):
     return GarageLedgerEntry.objects.filter(garage=garage).aggregate(v=Sum('delta'))['v'] or ZERO
 
 
+@_safe
 def garage_payment(org, entry, txn, user):
     amount = -entry.delta
     emit(org, key=f'gpay:{entry.pk}', kind='garage_payment', module='maintenance', title='Garage payment', direction='paid', amount=amount,
@@ -173,12 +203,14 @@ def garage_payment(org, entry, txn, user):
          txn_reference=txn.transaction_id, lines=[line('Garage payment', amount)])
 
 
+@_safe
 def garage_payment_reversed(org, entry, txn, user):
     emit(org, key=f'gpay-rev:{entry.pk}', original_key=f'gpay:{entry.pk}', kind='reversal', module='maintenance', title='Garage payment reversal',
          direction='reversed', amount=-entry.delta, role='vendor', garage=entry.garage, flags=['reversal'], user=user,
          txn_reference=txn.transaction_id if txn else None)
 
 
+@_safe
 def garage_bill(org, entry, what, user):
     """what: bill | adjustment | cancel. A bill is a payable being recognised: no money moves."""
     if not entry:
@@ -191,28 +223,36 @@ def garage_bill(org, entry, what, user):
 
 
 # ── general ──────────────────────────────────────────────────────────────────
-def custom_transaction(org, txn, user):
+@_safe
+def custom_transaction(org, txn, user, contact=None, party=None):
+    external = party or (contact and any(contact))
+    role = {'customer': 'client', 'driver': 'driver', 'owner': 'owner'}[party.kind] if party else ''
     income = txn.transaction_type == 'Income'
     emit(org, key=f'custom:{txn.pk}', kind='custom', module='accounts', title=f'Custom {"credit" if income else "debit"}: {txn.custom_title}'[:160],
-         direction='received' if income else 'expense', amount=txn.amount, role='', party_name=txn.related_person, vehicle_reg=txn.vehicle_reg,
+         direction='received' if income else ('paid' if external else 'expense'), amount=txn.amount,
+         party=party, role=role or (('client' if income else 'vendor') if external or txn.related_person else ''), contact=contact, party_name=txn.related_person, vehicle_reg=txn.vehicle_reg,
          method=txn.payment_method, txn_date=txn.date, source_reference=txn.reference, flags=['custom'] + (['fuel'] if _is_fuel(txn.custom_title) else []),
          user=user, txn_reference=txn.transaction_id, lines=[line(txn.custom_title, txn.amount)])
 
 
-def daily_expense(org, txn, title, user=None):
-    """A typed payee name is not a contact record, so only Admin is told. A vehicle on an expense never implies its driver."""
-    emit(org, key=f'expense:{txn.pk}', kind='expense', module='expenses', title=f'Expense: {txn.category}', direction='expense', amount=txn.amount,
-         role='', party_name=txn.related_person, vehicle_reg=txn.vehicle_reg, method=txn.payment_method, txn_date=txn.date,
+@_safe
+def daily_expense(org, txn, title, user=None, contact=None):
+    external = contact and any(contact)
+    emit(org, key=f'expense:{txn.pk}', kind='expense', module='expenses', title=f'Expense: {txn.category}',
+         direction='paid' if external else 'expense', amount=txn.amount, contact=contact,
+         role='vendor' if external or txn.related_person else '', party_name=txn.related_person, vehicle_reg=txn.vehicle_reg, method=txn.payment_method, txn_date=txn.date,
          source_reference=txn.reference, flags=['fuel'] if _is_fuel(txn.category) else [], user=user, txn_reference=txn.transaction_id,
          lines=[line(title or txn.category, txn.amount)])
 
 
+@_safe
 def account_transfer(org, txn, source, target, user=None):
     emit(org, key=f'transfer:{txn.pk}', kind='transfer', module='accounts', title=f'Transfer {source} to {target}'[:160], direction='transfer',
          amount=txn.amount, role='', flags=['noncash'], txn_date=txn.date, source_reference=txn.reference, user=user, txn_reference=txn.transaction_id)
 
 
 # ── agreements engine (Billing / Settlements pages) ──────────────────────────
+@_safe
 def agreement_payment(org, payment, user):
     party = payment.party
     role = {'driver': 'driver', 'owner': 'owner', 'customer': 'client'}[party.kind]
@@ -223,13 +263,69 @@ def agreement_payment(org, payment, user):
          source_reference=payment.reference, user=user, lines=[line(title, payment.amount)])
 
 
+@_safe
 def agreement_expense(org, expense, user):
+    from .helpers import period_parties
+    party = period_parties(expense.period).get(expense.paid_by)
+    role = 'client' if expense.paid_by == 'customer' else expense.paid_by if party else ''
     cash = expense.paid_by == 'operator'
     emit(org, key=f'agrexp:{expense.pk}', kind='agreement_expense', module='expenses', title=f'Vehicle cost: {expense.category}'[:160],
-         direction='expense' if cash else 'noncash', amount=expense.amount, role='', flags=([] if cash else ['noncash']) + (['fuel'] if _is_fuel(expense.category) else []),
+         direction='expense' if cash else 'noncash', amount=expense.amount, role=role, party=party, flags=([] if cash else ['noncash']) + (['fuel'] if _is_fuel(expense.category) else []),
          txn_date=expense.event_date, source_reference=expense.reference, user=user)
 
 
+@_safe
 def agreement_expense_reversed(org, expense, user):
+    from .helpers import period_parties
+    party = period_parties(expense.period).get(expense.paid_by)
+    role = 'client' if expense.paid_by == 'customer' else expense.paid_by if party else ''
     emit(org, key=f'agrexp-rev:{expense.pk}', original_key=f'agrexp:{expense.pk}', kind='reversal', module='expenses', title='Vehicle cost reversal',
-         direction='reversed', amount=expense.amount, role='', flags=['reversal'] + ([] if expense.paid_by == 'operator' else ['noncash']), user=user)
+         direction='reversed', amount=expense.amount, role=role, party=party, flags=['reversal'] + ([] if expense.paid_by == 'operator' else ['noncash']), user=user)
+
+
+@_safe
+def posting(org, key, kind, module, title, amount, user, party=None, *, original='', txn=None,
+            contact=None, role='', name='', vehicle='', on_date=None, balance=None, balance_label=''):
+    if party:
+        role = {'customer': 'client', 'driver': 'driver', 'owner': 'owner'}[party.kind]
+    flags = (['reversal'] if original else []) + ([] if txn else ['noncash'])
+    emit(org, key=key, kind=kind, module=module, title=title, amount=abs(amount), party=party,
+         role=role, contact=contact, party_name=name, vehicle_reg=vehicle, user=user, flags=flags,
+         direction='reversed' if original else 'noncash', original_key=original,
+         txn_date=txn.date if txn else on_date, method=txn.payment_method if txn else '',
+         txn_reference=txn.transaction_id if txn else None, balance=balance, balance_label=balance_label)
+
+
+@_safe
+def earning(org, entry, label, user, reverse=False):
+    key = f'earning:{entry.pk}'
+    posting(org, key + ('-rev' if reverse else ''), 'reversal' if reverse else entry.source_type,
+            'drivers', label + (' reversed' if reverse else ' earned'), entry.delta, user, entry.party,
+            original=key if reverse else '', on_date=None if reverse else entry.date,
+            balance=_bal(entry.party, A.DRIVER_SALARY), balance_label='Salary due')
+
+
+@_safe
+def expense_reversed(org, txn, rev, user):
+    key = f'expense:{txn.pk}'
+    rows = org.financial_notifications.filter(event__event_key=key, audience='party')
+    addresses = dict(rows.values_list('channel', 'intended'))
+    posting(org, f'expense-rev:{txn.pk}', 'reversal', 'expenses', f'{txn.category} expense reversed',
+            txn.amount, user, original=key, txn=rev, name=txn.related_person, role='vendor' if addresses else '',
+            contact=(addresses.get('sms', ''), addresses.get('email', '')))
+
+
+@_safe
+def settlement(org, period, version, user, reopened=False):
+    from .helpers import period_parties
+    from .statements import statement
+    totals = statement(period)
+    for side, party in period_parties(period).items():
+        if not party:
+            continue
+        due = totals[side]['due']
+        action = 'reopened' if reopened else 'closed'
+        label = 'credit' if due < 0 else 'balance due'
+        key = f'close:{period.pk}:{side}:{version}'
+        posting(org, key + ('-rev' if reopened else ''), 'settlement', 'billing',
+                f'Settlement {action}, {label}', due, user, party, original=key if reopened else '')

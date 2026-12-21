@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Optional, List
 from django.db import transaction
 from django.db.models import Q
-from ninja import Router, Schema, Header
+from ninja import Router, Schema, Header, Field
 from .errors import ApiError
 from ..models import (
     Organization, Membership, Party, Vehicle, VehiclePaper, AccountTransaction, SalaryPayment, RentAccrual,
@@ -119,6 +119,8 @@ class PartyPaymentIn(Schema):
 
 
 class VehiclePaymentIn(Schema):
+    recipient_phone: str = Field('', max_length=32)
+    recipient_email: str = Field('', max_length=254)
     account_id: Optional[int] = None   # the cash / bank account the money moved through
     direction: str
     amount: Decimal
@@ -132,6 +134,9 @@ class VehiclePaymentIn(Schema):
 
 
 class CustomTxnIn(Schema):
+    party_id: Optional[int] = None
+    recipient_phone: str = Field('', max_length=32)
+    recipient_email: str = Field('', max_length=254)
     account_id: Optional[int] = None
     transaction_type: str
     title: str
@@ -331,6 +336,8 @@ def owner_payment_receipt(request, org_id: int, owner_id: int, entry_id: int):
 
 
 class ExpenseRequestIn(Schema):
+    recipient_phone: str = Field('', max_length=32)
+    recipient_email: str = Field('', max_length=254)
     date: Date
     category: str
     title: str
@@ -486,15 +493,25 @@ def client_ledger_payment(request, org_id: int, client_id: int, payload: PartyPa
 
 # ─── vehicle payments ───────────────────────────────────────────────────────
 
+def _authorize_payment_contact(org, user, party_id):
+    if party_id is None:
+        return
+    party = Party.objects.filter(organization=org, pk=party_id).first()
+    if not party:
+        raise fin.FinanceError('party_not_found', 'Record not found', status=404)
+    authorize_org(user, org, {'driver': 'drivers', 'customer': 'clients', 'owner': 'owners'}[party.kind], 'view')
+
+
 @router.post('/orgs/{org_id}/vehicles/{vehicle_id}/payments')
 def vehicle_payment(request, org_id: int, vehicle_id: int, payload: VehiclePaymentIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'accounts', 'create')
+    _authorize_payment_contact(org, user, payload.party_id)
     vehicle = Vehicle.objects.filter(pk=vehicle_id, organization=org).first()
     if not vehicle:
         raise fin.FinanceError('not_found', 'Record not found', status=404)
     with fin.paid_from(payload.account_id):
         txn, replayed = fin.vehicle_payment(org, user, payload.direction, vehicle, payload.amount, payload.date, payload.counterparty, payload.payment_method,
-                                            payload.reference, payload.description, payload.invoice_id, payload.party_id, idem)
+                                            payload.reference, payload.description, payload.invoice_id, payload.party_id, idem, contact=(payload.recipient_phone, payload.recipient_email))
     return {'success': True, 'replayed': replayed, 'id': txn.pk, 'transactionId': txn.transaction_id, 'type': txn.transaction_type, 'amount': fin.S(txn.amount)}
 
 
@@ -525,9 +542,10 @@ def daily_report(request, org_id: int, day: date):
 @router.post('/orgs/{org_id}/transactions/custom')
 def custom_txn(request, org_id: int, payload: CustomTxnIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org, user = _ctx(request, org_id, 'accounts', 'create')
+    _authorize_payment_contact(org, user, payload.party_id)
     with fin.paid_from(payload.account_id):
         t, replayed = fin.custom_transaction(org, user, payload.transaction_type, payload.title, payload.amount, payload.date, payload.payment_method,
-                                             payload.description, payload.related_party, payload.vehicle_reg, payload.reference, idem)
+                                             payload.description, payload.related_party, payload.vehicle_reg, payload.reference, idem, party_id=payload.party_id, contact=(payload.recipient_phone, payload.recipient_email))
     return {'success': True, 'replayed': replayed, 'id': t.pk, 'transactionId': t.transaction_id, 'category': t.category, 'title': t.custom_title}
 
 

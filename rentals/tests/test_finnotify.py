@@ -26,6 +26,7 @@ class Providers:
     """Fake Alpha + fake Resend. Records everything that would have left the server."""
     def __init__(self):
         self.sms, self.mail, self.sms_reply, self.mail_reply, self.n = [], [], None, None, 7000
+        self.destinations = {}
 
     def call(self, req, key):
         if req.get_method() == 'POST':
@@ -33,8 +34,12 @@ class Providers:
             if self.sms_reply:
                 return self.sms_reply
             self.n += 1
+            self.destinations[str(self.n)] = self.sms[-1]['to']
             return (200, {'error': 0, 'msg': 'ok', 'data': {'request_id': self.n}}, '{"error":0}', '')
-        return (200, {'error': 0, 'msg': 'Success', 'data': {'request_id': 1, 'request_status': 'Complete', 'recipients': [{'status': 'Delivered'}]}}, '{}', '')
+        rid = req.full_url.split('?')[0].rstrip('/').split('/')[-1]
+        recipients = [{'status': 'Delivered', 'number': self.destinations.get(rid)}]
+        return (200, {'error': 0, 'msg': 'Success', 'data': {'request_id': rid, 'request_status': 'Complete',
+                                                          'recipients': recipients}}, '{}', '')
 
     def email(self, to, subject, text, html='', reply_to='', from_name=''):
         self.mail.append({'to': to, 'subject': subject, 'text': text, 'html': html, 'reply_to': reply_to, 'from_name': from_name})
@@ -154,9 +159,9 @@ class DriverEventTests(Base):
         self.assertEqual((ev.kind, ev.direction, ev.amount, ev.period, ev.balance), ('driver_salary', 'paid', D('18000'), 'Nov 2026', D('0')))
         self.assertEqual(ev.reference, AccountTransaction.objects.get(category='Driver Salary').transaction_id)
         msg = self.party_sms().message
-        self.assertEqual(msg, f'TASIN: Dear Karim Mia (DEMO), salary Tk 18,000 paid for Nov 2026. Remaining salary due Tk 0. Ref: {ev.reference}. Help: 01800000001.')
+        self.assertEqual(msg, f'Tasin Enterprise: Salary BDT 18,000.00 paid to you for Nov 2026. Remaining salary due BDT 0.00. 20 Nov 2026. Ref: {ev.reference}.')
         admin = self.rows()[('admin', 'sms')].message
-        self.assertEqual(admin, f'TASIN: Salary payment. Driver: Karim Mia (DEMO). Paid: Tk 18,000. Ref: {ev.reference}.')
+        self.assertEqual(admin, f'Tasin Enterprise: Salary payment. Driver: Karim Mia (DEMO). Paid: BDT 18,000.00. 20 Nov 2026. Ref: {ev.reference}.')
 
     def test_partial_salary_with_advance_and_fuel_is_one_combined_breakdown(self):
         self.advance(3000); self.fuel(1000); self.reset()
@@ -167,9 +172,9 @@ class DriverEventTests(Base):
         self.assertEqual((ev.amount, ev.balance), (D('10000'), D('4000')))
         self.assertEqual(len(self.p.sms), 2)
         msg = self.party_sms().message
-        self.assertIn('salary Tk 10,000 paid for Nov 2026. Deducted Tk 4,000. Remaining salary due Tk 4,000.', msg)
+        self.assertIn('Salary BDT 10,000.00 paid to you for Nov 2026. Deducted BDT 4,000.00. Remaining salary due BDT 4,000.00.', msg)
         mail = next(m for m in self.p.mail if m['to'] == 'karim@example.test')
-        for piece in ('Salary paid', 'Advance deducted (no cash)', 'Fuel/Gas deducted (no cash)', 'Total: Tk 10,000', ev.reference, 'Accounts contact: 01800000001'):
+        for piece in ('Salary paid', 'Advance deducted (no cash)', 'Fuel/Gas deducted (no cash)', 'Total: BDT 10,000.00', ev.reference, 'Accounts contact: 01800000001'):
             self.assertIn(piece, mail['html'])
         cash = AccountTransaction.objects.filter(organization=self.org, category='Driver Salary')
         self.assertEqual(sum(t.amount for t in cash), ev.amount)    # reconciles with the books
@@ -177,7 +182,7 @@ class DriverEventTests(Base):
     def test_advance_and_advance_recovery_only(self):
         self.advance(5000)
         self.assert_four(DRV, 'karim@example.test')
-        self.assertIn('advance Tk 5,000 paid.', self.party_sms().message)
+        self.assertIn('Advance BDT 5,000.00 paid to you.', self.party_sms().message)
         self.assertEqual(self.last().balance, D('5000'))
         self.categories(noncash=True); self.reset()
         self.salary(advance_adjustment=5000, amount_paid=0)          # recovery without cash
@@ -189,9 +194,10 @@ class DriverEventTests(Base):
     def test_petrol_gas_money_paid(self):
         self.fuel(2500)
         self.assert_four(DRV, 'karim@example.test')
-        self.assertIn('fuel/gas payment Tk 2,500 completed. Vehicle: DHAKA METRO GA 11-2233.', self.party_sms().message)
+        self.assertIn('Fuel/gas BDT 2,500.00 paid to you. Vehicle: DHAKA METRO GA 11-2233.', self.party_sms().message)
 
-    def test_driver_paid_fuel_himself_is_only_a_payable_and_off_by_default(self):
+    def test_driver_paid_fuel_himself_is_only_a_payable_and_can_be_disabled(self):
+        self.categories(noncash=False)
         self.fuel(900, direction='company_owes')
         ev = self.last()
         self.assertEqual(ev.direction, 'noncash')
@@ -200,12 +206,12 @@ class DriverEventTests(Base):
         self.assertEqual((self.p.sms, self.p.mail), ([], []))
         self.categories(noncash=True)
         self.fuel(950, direction='company_owes')
-        self.assertIn('Fuel/Gas reimbursement recorded: Tk 950. No money was transferred. Reimbursement due to you Tk 1,850.', self.party_sms().message)
+        self.assertIn('Fuel/Gas reimbursement recorded: BDT 950.00. No money was transferred. Reimbursement due to you BDT 1,850.00.', self.party_sms().message)
 
     def test_ad_hoc_payout(self):
         self.post(f'/tasin-drivers/{self.driver.pk}/payments', {'amount': 4000, 'date': DAY})
         self.assert_four(DRV, 'karim@example.test')
-        self.assertIn('Tk 4,000 paid to you. Remaining salary due Tk 14,000.', self.party_sms().message)
+        self.assertIn('BDT 4,000.00 paid to you. Remaining salary due BDT 14,000.00.', self.party_sms().message)
 
     def test_salary_reversal_is_a_correction_not_a_payment(self):
         sid = self.salary().json()
@@ -217,7 +223,7 @@ class DriverEventTests(Base):
         self.assertEqual((ev.direction, ev.original_id, ev.original_reference), ('reversed', original.pk, original.reference))
         self.assertNotEqual(ev.reference, original.reference)
         msg = self.party_sms().message
-        self.assertIn(f'transaction {original.reference} for Tk 18,000 has been reversed. New ref: {ev.reference}.', msg)
+        self.assertIn(f'Transaction {original.reference} for BDT 18,000.00 has been reversed.', msg)
         self.assertNotIn(' paid', msg)
         self.assertEqual(len(self.p.sms), 2)
 
@@ -232,9 +238,10 @@ class DriverEventTests(Base):
     def test_custom_driver_expense_is_admin_only_because_payee_is_typed_text(self):
         self.post('/transactions/custom', {'transaction_type': 'Expense', 'title': 'Driver allowance', 'amount': 500, 'date': DAY, 'related_party': self.driver.name})
         ev = self.last()
-        self.assertEqual({a for a, _ in self.rows(ev)}, {'admin'})
+        self.assertIn('No linked party record', self.party_sms(ev).reason)
+        self.assertEqual(self.rows(ev)[('party', 'email')].status, 'skipped')
         self.assertEqual(self.p.sms_to(), [ADMIN_SMS])
-        self.assertIn('Custom debit: Driver allowance. Payee: Karim Mia (DEMO). Expense paid: Tk 500.', self.rows()[('admin', 'sms')].message)
+        self.assertIn('Custom debit: Driver allowance. Payee: Karim Mia (DEMO). Expense paid: BDT 500.00.', self.rows()[('admin', 'sms')].message)
 
 
 # ── owner ────────────────────────────────────────────────────────────────────
@@ -243,6 +250,7 @@ class OwnerEventTests(Base):
         self.post(f'/owners/{self.owner.pk}/charges', {'amount': amount, 'date': DAY, 'description': 'Rent top-up (DEMO)'})
 
     def test_charge_and_rent_accrual_never_claim_a_payment(self):
+        self.categories(noncash=False)
         self.charge()
         ev = self.last()
         self.assertEqual((ev.direction, ev.kind), ('noncash', 'owner_charge'))
@@ -268,7 +276,7 @@ class OwnerEventTests(Base):
         self.post(f'/tasin-owners/{self.owner.pk}/payments', {'amount': 50000, 'date': DAY})
         self.assert_four(OWN, 'owner@example.test')
         ev = self.last()
-        self.assertEqual(self.party_sms().message, f'TASIN: Dear Abdul Owner (DEMO), Tk 50,000 paid. Remaining payable Tk 25,000. Ref: {ev.reference}. Help: 01800000002.')
+        self.assertEqual(self.party_sms().message, f'Tasin Enterprise: Owner payment: BDT 50,000.00 paid to you. Remaining payable BDT 25,000.00. 20 Nov 2026. Ref: {ev.reference}.')
         self.reset()
         self.post(f'/owners/{self.owner.pk}/ledger-payments', {'amount': 25000, 'date': DAY})
         self.assert_four(OWN, 'owner@example.test')
@@ -287,6 +295,7 @@ class OwnerEventTests(Base):
 # ── client ───────────────────────────────────────────────────────────────────
 class ClientEventTests(Base):
     def test_unpaid_invoice_is_not_a_payment(self):
+        self.categories(noncash=False)
         self.invoice()
         ev = self.last()
         self.assertEqual((ev.kind, ev.direction), ('invoice_raised', 'noncash'))
@@ -299,8 +308,8 @@ class ClientEventTests(Base):
         ev = self.last()
         number = ev.invoice_number
         self.assertEqual(self.party_sms().message,
-                         f'TASIN: Dear Rahim Traders (DEMO), Tk 20,000 received for invoice {number}. Remaining due Tk 10,000. Ref: {ev.reference}. Billing: 01800000003.')
-        self.assertIn('Received: Tk 20,000', self.rows()[('admin', 'sms')].message)
+                         f'Tasin Enterprise: Payment received from you: BDT 20,000.00 for invoice {number}. Remaining due BDT 10,000.00. 20 Nov 2026. Ref: {ev.reference}.')
+        self.assertIn('Received: BDT 20,000.00', self.rows()[('admin', 'sms')].message)
         self.reset(); self.pay_invoice(inv, 10000)
         self.assertEqual(self.last().balance, D('0'))
         self.assertEqual(len(self.p.sms), 2)
@@ -309,24 +318,25 @@ class ClientEventTests(Base):
         self.invoice(5000); self.reset()
         self.post(f'/tasin-clients/{self.client_p.pk}/collections', {'amount': 2000, 'date': DAY})
         self.assert_four(CLI, 'billing@example.test')
-        self.assertIn('Tk 2,000 received. Remaining due Tk 3,000.', self.party_sms().message)
+        self.assertIn('Payment received from you: BDT 2,000.00. Remaining due BDT 3,000.00.', self.party_sms().message)
 
     def test_money_paid_to_a_client_is_described_as_paid_to_you(self):
         self.post(f'/vehicles/{self.vehicle.pk}/payments', {'direction': 'make', 'amount': 800, 'date': DAY, 'party_id': self.client_p.pk, 'reference': 'RF-1'})
         msg = self.party_sms().message
-        self.assertIn('Tk 800 paid to you.', msg)
+        self.assertIn('BDT 800.00 paid to you.', msg)
         self.assertNotIn('received', msg)
 
 
 # ── garage, expenses, internal ───────────────────────────────────────────────
 class OtherEventTests(Base):
     def test_bill_is_noncash_then_payment_and_reversal(self):
+        self.categories(noncash=False)
         self.maintenance(8500)
         self.assertEqual((self.last().kind, self.last().direction), ('garage_bill', 'noncash'))
         self.assertEqual(self.p.sms, [])
         self.post(f'/tasin-garages/{self.garage.pk}/payments', {'amount': 3000, 'date': DAY})
         self.assert_four(GRG, 'garage@example.test')
-        self.assertIn('Tk 3,000 paid to you. Remaining payable Tk 5,500.', self.party_sms().message)
+        self.assertIn('BDT 3,000.00 paid to you. Remaining payable BDT 5,500.00.', self.party_sms().message)
         original = self.last(); self.reset()
         entry = GarageLedgerEntry.objects.get(organization=self.org, entry_type='payment')
         self.post(f'/garage-payments/{entry.pk}/reverse', {'reason': 'x'})
@@ -334,7 +344,7 @@ class OtherEventTests(Base):
         self.assertEqual(len(self.p.sms), 2)
 
     def test_garage_without_contact_still_alerts_admin(self):
-        self.maintenance(); Garage.objects.filter(pk=self.garage.pk).update(mobile='', email='')
+        self.maintenance(); self.reset(); Garage.objects.filter(pk=self.garage.pk).update(mobile='', email='')
         self.post(f'/tasin-garages/{self.garage.pk}/payments', {'amount': 100, 'date': DAY})
         r = self.rows()
         self.assertEqual((r[('party', 'sms')].status, r[('party', 'email')].status), ('skipped', 'skipped'))
@@ -343,7 +353,8 @@ class OtherEventTests(Base):
     def test_expense_on_a_vehicle_never_notifies_its_driver(self):
         self.post('/tasin-expenses', {'date': DAY, 'category': 'Petrol', 'title': 'Fuel', 'amount': 1500, 'vehicle_reg': self.vehicle.registration, 'paid_to': 'Pump'})
         ev = self.last()
-        self.assertEqual({a for a, _ in self.rows(ev)}, {'admin'})
+        self.assertIn('No linked party record', self.party_sms(ev).reason)
+        self.assertEqual(self.rows(ev)[('party', 'email')].status, 'skipped')
         self.assertIn('fuel', ev.flags)
         self.assertEqual(self.p.sms_to(), [ADMIN_SMS])
         self.categories(fuel=False); self.reset()
@@ -351,11 +362,12 @@ class OtherEventTests(Base):
         self.assertEqual(self.p.sms, [])
         self.assertIn('Fuel and gas', self.rows()[('admin', 'sms')].reason)
 
-    def test_internal_transfer_is_silent_by_default(self):
+    def test_internal_transfer_only_alerts_admin(self):
         bank = FinancialAccount.objects.create(organization=self.org, account_id='ACC-002', name='Bank', account_type='Bank', opening_balance=0, current_balance=0)
         self.post('/tasin-accounts/transfer', {'from_account_id': self.cash.pk, 'to_account_id': bank.pk, 'amount': 100})
         self.assertEqual(self.last().direction, 'transfer')
-        self.assertEqual(self.p.sms, [])
+        self.assertEqual(self.p.sms_to(), [ADMIN_SMS])
+        self.assertEqual([m['to'] for m in self.p.mail], [ADMIN_MAIL])
 
     def test_opening_balances_and_duties_and_reports_send_nothing(self):
         self.post(f'/parties/{self.owner.pk}/opening-balance', {'balance_type': 'payable', 'amount': 999, 'date': DAY})
@@ -375,7 +387,7 @@ class GarageBillChangeTests(Base):
     def test_bill_adjustment_and_cancellation_are_noncash(self):
         self.categories(noncash=True)
         m = self.maintenance(1000)
-        self.assertIn('Garage bill recorded: Tk 1,000. No money was transferred. Remaining payable Tk 1,000.', self.party_sms().message)
+        self.assertIn('Garage bill recorded: BDT 1,000.00. No money was transferred. Remaining payable BDT 1,000.00.', self.party_sms().message)
         self.api('put', f"/tasin-maintenance/{m['id']}", {'vehicle_reg': self.vehicle.registration, 'garage_name': self.garage.name, 'date': DAY,
                  'problem_description': 'Oil', 'service_type': 'Oil Change', 'labour_cost': 1500})
         self.assertEqual((self.last().kind, self.last().amount), ('garage_adjustment', D('500')))
@@ -400,10 +412,10 @@ class CombinedPaymentTests(Base):
         ev = self.last()
         self.assertEqual((ev.kind, ev.amount, ev.reference), ('combined', D('22000'), r['reference']))
         self.assertEqual(self.party_sms().message,
-                         f'TASIN: Dear Karim Mia (DEMO), Tk 22,000 paid. Salary 18,000; Petrol 2,500; Advance 1,000; Allowance 500. Ref: {ev.reference}. Help: 01800000001.')
-        self.assertIn('Salary 18,000; Petrol 2,500; Advance 1,000; Allowance 500', self.rows()[('admin', 'sms')].message)
+                         f'Tasin Enterprise: BDT 22,000.00 paid. Salary 18,000.00; Petrol 2,500.00; Advance 1,000.00; Allowance 500.00. 20 Nov 2026. Ref: {ev.reference}.')
+        self.assertIn('Salary 18,000.00; Petrol 2,500.00; Advance 1,000.00; Allowance 500.00', self.rows()[('admin', 'sms')].message)
         mail = next(m for m in self.p.mail if m['to'] == 'karim@example.test')
-        for piece in ('Salary', 'Petrol', 'Allowance', 'Total: Tk 22,000'):
+        for piece in ('Salary', 'Petrol', 'Allowance', 'Total: BDT 22,000.00'):
             self.assertIn(piece, mail['html'])
         cash_out = sum(t.amount for t in AccountTransaction.objects.filter(organization=self.org, transaction_type='Expense'))
         self.assertEqual(cash_out, D('22000'))                       # reconciles exactly with the accounts
@@ -451,7 +463,7 @@ class CombinedPaymentTests(Base):
 # ── recipients and channels ──────────────────────────────────────────────────
 class RecipientTests(Base):
     def test_missing_and_invalid_contacts_never_block_or_fall_back(self):
-        for phone, email, why in (('', 'k@example.test', 'No mobile number'), ('12345', 'k@example.test', 'not a valid Bangladesh')):
+        for phone, email, why in (('', 'k@example.test', 'No phone number'), ('12345', 'k@example.test', 'not a valid Bangladesh')):
             Party.objects.filter(pk=self.driver.pk).update(phone=phone, email=email)
             self.reset(); self.advance(10)
             r = self.rows()
@@ -471,11 +483,13 @@ class RecipientTests(Base):
         self.advance(10)
         self.assertIn('opted out', self.party_sms().reason)
 
-    def test_admin_with_the_same_number_gets_both_messages(self):
-        NotifySettings.objects.filter(organization=self.org).update(admin_phone=DRV)
+    def test_shared_address_receives_one_copy_per_role(self):
+        NotifySettings.objects.filter(organization=self.org).update(admin_phone=DRV, admin_email=self.driver.email)
         self.advance(10)
         self.assertEqual(self.p.sms_to(), [DRV, DRV])
+        self.assertEqual([m['to'] for m in self.p.mail], [self.driver.email] * 2)
         self.assertNotEqual(self.p.sms[0]['msg'], self.p.sms[1]['msg'])
+        self.assertEqual(self.last().notifications.count(), 4)
 
     def test_channel_and_role_controls(self):
         self.api('put', '/tasin-settings/notify', {'channels': {'driver': {'sms': False}, 'admin': {'email': False}}})
@@ -569,14 +583,12 @@ class DisabledAndLiveTests(Base):
         self.api('put', '/tasin-settings/sms', {'mode': 'live', 'confirm_live': sms_alpha.LIVE_PHRASE})
         self.assertTrue(AuditEvent.objects.filter(organization=self.org, action='notify.live.activate').exists())
 
-    def test_live_daily_and_monthly_limits(self):
-        NotifySettings.objects.filter(organization=self.org).update(live_daily_limit=3)
-        self.advance(10); self.advance(10)
-        self.assertEqual(len(self.p.sms), 3)
-        self.assertIn('daily live SMS limit', N.objects.filter(status='skipped', channel='sms').get().reason)
-        NotifySettings.objects.filter(organization=self.org).update(live_daily_limit=100, live_monthly_limit=3)
-        self.advance(10)
-        self.assertEqual(len(self.p.sms), 3)
+    def test_live_delivery_has_no_application_quota(self):
+        NotifySettings.objects.filter(organization=self.org).update(live_daily_limit=1, live_monthly_limit=2)
+        for _ in range(4):
+            self.advance(10)
+        self.assertEqual(len(self.p.sms), 8)
+        self.assertEqual(len(self.p.mail), 8)
 
     def test_masking_required_never_falls_back_to_non_masking(self):
         NotifySettings.objects.filter(organization=self.org).update(masking_required=True)
@@ -729,7 +741,7 @@ class SettingsAndSecurityTests(Base):
         self.assertEqual(pv['encoding'], 'Unicode')
         self.advance(100)
         row = self.party_sms()
-        self.assertEqual((row.template_version, row.message), (1, f'TASIN: প্রিয় Karim Mia (DEMO), অগ্রিম Tk 100। Ref {self.last().reference}'))
+        self.assertEqual((row.template_version, row.message), (1, f'TASIN: প্রিয় Karim Mia (DEMO), অগ্রিম Tk 100.00। Ref {self.last().reference}'))
         self.assertEqual(self.api('put', path, {'sms': ''}).json()['sms'], j['defaults']['sms'])
         self.assertIn('{{ 7*7 }}', sms_alpha.render('{{ 7*7 }}', {}))           # no expression is ever evaluated
 

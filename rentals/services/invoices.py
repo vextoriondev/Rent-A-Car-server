@@ -54,6 +54,9 @@ def issue_invoice(org,user,data,key):
     InvoiceLine.objects.bulk_create([InvoiceLine(invoice=invoice,obligation=available[i],description=available[i].get_kind_display(),amount=available[i].amount) for i in wanted])
     remember(org,'invoice',key,data,invoice)
     audit(org,user,'invoice.issue','invoice',invoice.pk,after={'number':invoice.number,'amount':amount,'period_id':period.pk,'obligation_ids':wanted})
+    from .fin_events import posting
+    posting(org, f'billing:{invoice.pk}', 'invoice_raised', 'billing', f'Invoice {invoice.number} issued',
+            amount, user, invoice.party, on_date=issue)
     return invoice
 
 @transaction.atomic
@@ -64,4 +67,7 @@ def void_invoice(org,user,invoice_id,reason):
     if invoice_summary(invoice)['paid']>0:raise DomainError('payments_are_allocated_to_this_invoice_reverse')
     invoice.state=Invoice.State.VOID;invoice.void_reason=reason.strip()[:240];invoice.save(update_fields=['state','void_reason'])
     audit(org,user,'invoice.void','invoice',invoice.pk,before={'state':'issued'},after={'state':'void'},reason=reason)
+    from .fin_events import posting
+    posting(org, f'billing-void:{invoice.pk}', 'reversal', 'billing', f'Invoice {invoice.number} cancelled',
+            total(invoice.lines, 'amount'), user, invoice.party, original=f'billing:{invoice.pk}')
     return invoice
