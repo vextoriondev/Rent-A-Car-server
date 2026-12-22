@@ -15,6 +15,8 @@ from .parties import Party, Vehicle
 
 class PartyLedgerEntry(models.Model):
     class Account(models.TextChoices):
+        EMPLOYEE_SALARY = 'employee_salary', 'Office salary payable'
+        EMPLOYEE_ADVANCE = 'employee_advance', 'Office salary advance'
         OWNER_PAYABLE = 'owner_payable', 'Owner payable (+ = we owe the owner)'
         CLIENT_RECEIVABLE = 'client_receivable', 'Client receivable (+ = client owes us)'
         DRIVER_SALARY = 'driver_salary', 'Driver salary due (+ = we owe the driver)'
@@ -35,6 +37,8 @@ class PartyLedgerEntry(models.Model):
         REVERSAL = 'reversal', 'Reversal'
         LEGACY = 'legacy', 'Migrated legacy balance'
 
+    transaction = models.ForeignKey('rentals.AccountTransaction', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    evidence = models.ManyToManyField('rentals.Attachment', blank=True, related_name='+')
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='party_ledger')
     party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='ledger_entries')
     account = models.CharField(max_length=30, choices=Account.choices)

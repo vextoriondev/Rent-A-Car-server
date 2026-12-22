@@ -26,6 +26,8 @@ DEFAULTS = {
         'Payment received BDT {amount} - {reference}', 'We have received your payment. Thank you.'),
     'client.paid': ('Money paid to client', 'client', 'Tasin Enterprise: {title}: BDT {amount} paid to you.' + _TAIL,
         'Payment to you BDT {amount} - {reference}', 'A payment from us to you has been recorded.'),
+    'employee.paid': ('Employee payment', 'employee', 'Tasin Enterprise: {title}: BDT {amount} paid to you.[ {balance_label} BDT {balance}.]' + _TAIL,
+        'Payment BDT {amount} - {reference}', 'Your payment has been recorded.'),
     'vendor.paid': ('Garage/vendor payment', 'vendor', 'Tasin Enterprise: {title}: BDT {amount} paid to you.[ {balance_label} BDT {balance}.]' + _TAIL,
         'Payment BDT {amount} - {reference}', 'A payment to your business has been recorded.'),
     'party.received': ('Money received from a driver/owner/vendor', '', 'Tasin Enterprise: {title}: BDT {amount} received from you.[ {balance_label} BDT {balance}.]' + _TAIL,

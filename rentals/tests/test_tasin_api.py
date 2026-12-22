@@ -24,7 +24,7 @@ class TasinApiTests(TestCase):
         self.assertEqual(r2.status_code, 200)
         data = r2.json()
         self.assertTrue(data['connected'])
-        self.assertEqual(data['total_modules'], 15)
+        self.assertEqual(data['total_modules'], 16)
 
     def test_dashboard_kpis(self):
         r = self.c.get(f'/api/v1/orgs/{self.org.pk}/dashboard/kpis')

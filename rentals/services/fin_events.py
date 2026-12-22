@@ -191,7 +191,7 @@ def rent_reversed(org, acc, user):
 
 # ── garage ───────────────────────────────────────────────────────────────────
 def _gbal(garage):
-    return GarageLedgerEntry.objects.filter(garage=garage).aggregate(v=Sum('delta'))['v'] or ZERO
+    return GarageLedgerEntry.objects.filter(garage=garage, side='payable').aggregate(v=Sum('delta'))['v'] or ZERO
 
 
 @_safe

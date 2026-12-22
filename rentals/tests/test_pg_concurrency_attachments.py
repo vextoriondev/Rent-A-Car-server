@@ -10,7 +10,7 @@ from datetime import date
 from unittest import skipUnless
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection, close_old_connections
+from django.db import connection, connections
 from django.test import TransactionTestCase, Client, override_settings
 from PIL import Image
 from rentals.models import Organization, Membership, Party, Vehicle, Attachment
@@ -38,7 +38,7 @@ def run_parallel(n, fn):
         except Exception as exc:
             results[i] = exc
         finally:
-            close_old_connections()
+            connections.close_all()
 
     ts = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
     [t.start() for t in ts]

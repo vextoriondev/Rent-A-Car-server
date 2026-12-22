@@ -21,6 +21,7 @@ MODULE_REGISTRY = [
     {'key': 'owners', 'name': 'Owners Management', 'description': 'Vehicle owners, contracts, and monthly payables'},
     {'key': 'vehicles', 'name': 'Vehicles Management', 'description': 'Fleet directory, specs, mobil counter, and papers'},
     {'key': 'drivers', 'name': 'Drivers & Attendance', 'description': 'Driver roster, daily attendance register, licenses'},
+    {'key': 'employees', 'name': 'Employee Management', 'description': 'Office employees, private records, payroll and attendance'},
     {'key': 'clients', 'name': 'Clients & Companies', 'description': 'Corporate clients, profiles, and trade licenses'},
     {'key': 'duties', 'name': 'Duties & Trips', 'description': 'Daily trip assignments, slips, and dispatch sheets'},
     {'key': 'expenses', 'name': 'Daily Expenses', 'description': 'Fuel, mobil, toll, maintenance expense vouchers'},
@@ -63,6 +64,7 @@ DEFAULT_ROLE_MODULE_ACTIONS: Dict[str, Dict[str, Dict[str, bool]]] = {
         for m in ALL_MODULE_KEYS
     },
     'admin': {
+        'employees': {action: True for action in PERMISSION_ACTIONS},
         'dashboard': {'view': True, 'create': False, 'edit': False, 'delete': False, 'export': True, 'approve': False},
         'owners': {'view': True, 'create': True, 'edit': True, 'delete': False, 'export': True, 'approve': True},
         'vehicles': {'view': True, 'create': True, 'edit': True, 'delete': False, 'export': True, 'approve': True},

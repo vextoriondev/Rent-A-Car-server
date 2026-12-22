@@ -2,8 +2,16 @@ from django.conf import settings
 from django.db import models
 from .organizations import Organization, Branch
 
+class RentalParties(models.Manager):
+    """Keep private office records out of the existing rental and portal endpoints."""
+    def get_queryset(self):
+        return super().get_queryset().exclude(kind__in=('employee', 'vendor'))
+
+
 class Party(models.Model):
-    class Kind(models.TextChoices): OWNER='owner','Owner'; DRIVER='driver','Driver'; CUSTOMER='customer','Customer'
+    directory = models.Manager()
+    objects = RentalParties()
+    class Kind(models.TextChoices): OWNER='owner','Owner'; DRIVER='driver','Driver'; CUSTOMER='customer','Customer'; EMPLOYEE='employee','Employee'; VENDOR='vendor','Supplier'
     class Channel(models.TextChoices): SMS='sms','SMS'; WHATSAPP='whatsapp','WhatsApp'; EMAIL='email','Email'; NONE='none','None'
     organization = models.ForeignKey(Organization,on_delete=models.CASCADE)
     kind = models.CharField(max_length=10,choices=Kind.choices)

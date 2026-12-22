@@ -9,7 +9,7 @@ import zipfile
 from django.conf import settings
 from django.db import IntegrityError, OperationalError, ProgrammingError, transaction
 from django.db.models import Sum, Count, Q
-from ...models import Attachment, Party, Vehicle, TasinAgreement, MaintenanceRecord, AccountTransaction, ExpenseRequest
+from ...models import Attachment, Party, Vehicle, TasinAgreement, MaintenanceRecord, AccountTransaction, ExpenseRequest, Garage
 from ..audit import audit
 from ..finance import FinanceError
 from . import images
@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 
 # entity type -> (FK field on Attachment, RBAC module, queryset factory)
 ENTITIES = {
+    'employee': ('party', 'employees', lambda org: Party.directory.filter(organization=org, kind='employee')),
+    'supplier': ('party', 'accounts', lambda org: Party.directory.filter(organization=org, kind='vendor')),
+    'garage': ('garage', 'maintenance', lambda org: Garage.objects.filter(organization=org)),
     'owner': ('party', 'owners', lambda org: Party.objects.filter(organization=org, kind=Party.Kind.OWNER)),
     'driver': ('party', 'drivers', lambda org: Party.objects.filter(organization=org, kind=Party.Kind.DRIVER)),
     'client': ('party', 'clients', lambda org: Party.objects.filter(organization=org, kind=Party.Kind.CUSTOMER)),
@@ -29,6 +32,9 @@ ENTITIES = {
     'expense_request': ('expense_request', 'expenses', lambda org: ExpenseRequest.objects.filter(organization=org)),
 }
 CATEGORIES = {
+    'employee': {'nid','passport','joining','appointment','agreement','certificate','salary','other'},
+    'supplier': {'bill','receipt','other'},
+    'garage': {'bill','invoice','receipt','repair','voucher','other'},
     'owner': {'nid', 'ownership', 'financial', 'other'},
     'driver': {'nid', 'license', 'passport', 'other'},
     'client': {'trade_license', 'nid', 'other'},
@@ -38,7 +44,7 @@ CATEGORIES = {
     'transaction': {'receipt', 'bill', 'voucher', 'other'},
     'expense_request': {'receipt', 'bill', 'voucher', 'other'},
 }
-PROFILE_ENTITIES = {'owner', 'driver', 'client', 'vehicle'}
+PROFILE_ENTITIES = {'employee', 'owner', 'driver', 'client', 'vehicle'}
 # identity papers: visible only to users who may EDIT the module (view-only roles never see or fetch them)
 SENSITIVE_CATEGORIES = {'nid', 'passport', 'license'}
 KINDS = {k for k, _ in Attachment.Kind.choices}
@@ -211,6 +217,8 @@ def to_dict(a, org_id=None):
 def list_for(org, entity_type, pk, include_sensitive=True):
     field, obj = get_entity(org, entity_type, pk)
     rows = Attachment.objects.filter(organization=org, **{field: obj.pk}).select_related('uploaded_by').order_by('kind', '-created_at')
+    if not include_sensitive and entity_type == 'employee':
+        rows = rows.filter(kind='profile')
     if not include_sensitive:
         rows = rows.exclude(category__in=SENSITIVE_CATEGORIES)
     return [to_dict(a, org.pk) for a in rows]
@@ -224,9 +232,13 @@ def upload(org, user, entity_type, pk, *, filename, data, kind='document', categ
     if upload_key:
         prior = Attachment.objects.filter(organization=org, upload_key=upload_key).first()
         if prior:
+            if prior.owner_ref != (field, entity.pk):
+                raise err('conflict', 'Upload key already used', status=409)
             return prior, False            # retry of an upload that already succeeded
     mime, ext, w, h = sniff(data)
     check_size(mime, len(data))
+    if entity_type in ('employee','garage','supplier','maintenance') and mime != 'application/pdf' and not mime.startswith('image/'):
+        raise err('unsupported_file', 'Choose a PDF or an image.')
     if kind in ('profile', 'photo') and not mime.startswith('image/'):
         raise err('image_required', 'Photos must be image files')
     scan_hook(data, mime)
@@ -244,7 +256,7 @@ def upload(org, user, entity_type, pk, *, filename, data, kind='document', categ
     old_keys = []
     try:
         with transaction.atomic():
-            if type(entity).objects.select_for_update().filter(pk=entity.pk).first() is None:      # serialize uploads per record; refuse a record deleted meanwhile
+            if type(entity)._base_manager.select_for_update().filter(pk=entity.pk).first() is None:      # serialize uploads per record; refuse a record deleted meanwhile
                 raise err('not_found', 'Record not found', status=404)
             existing = Attachment.objects.filter(organization=org, **{field: entity.pk})
             dup = existing.filter(sha256=sha, kind=kind).first()
@@ -269,7 +281,7 @@ def upload(org, user, entity_type, pk, *, filename, data, kind='document', categ
     except IntegrityError:
         _delete_keys(written)
         winner = Attachment.objects.filter(organization=org, upload_key=upload_key).first() if upload_key else None
-        if winner:
+        if winner and winner.owner_ref == (field, entity.pk):
             return winner, False
         raise err('conflict', 'Another upload for this record was in progress, please retry', status=409)
     return att, True
@@ -295,7 +307,7 @@ def retry_processing(org, user, att):
 def _owner_type(att):
     field, pk = att.owner_ref
     if field == 'party':
-        return {'owner': 'owner', 'driver': 'driver', 'customer': 'client'}.get(att.party.kind, 'owner')
+        return {'owner': 'owner', 'driver': 'driver', 'customer': 'client', 'employee': 'employee', 'vendor': 'supplier'}.get(att.party.kind, 'owner')
     return field
 
 
@@ -372,7 +384,7 @@ def usage(org):
     for etype, (field, _m, _q) in ENTITIES.items():
         q = rows.filter(**{field + '__isnull': False})
         if field == 'party':
-            q = q.filter(party__kind={'owner': 'owner', 'driver': 'driver', 'client': 'customer'}[etype])
+            q = q.filter(party__kind={'owner': 'owner', 'driver': 'driver', 'client': 'customer', 'employee':'employee', 'supplier':'vendor'}[etype])
         agg = q.aggregate(n=Count('id'), size=Sum('size_stored'))
         by_module[etype] = {'files': agg['n'] or 0, 'bytes': agg['size'] or 0}
     images_n = rows.filter(mime_type__startswith='image/').count()
@@ -405,16 +417,18 @@ def profile_map(org, field):
     return out
 
 
-ENTITY_Q = {'owner': Q(party__kind='owner'), 'driver': Q(party__kind='driver'), 'client': Q(party__kind='customer'),
+ENTITY_Q = {'garage': Q(garage__isnull=False), 'employee': Q(party__kind='employee'), 'supplier': Q(party__kind='vendor'), 'owner': Q(party__kind='owner'), 'driver': Q(party__kind='driver'), 'client': Q(party__kind='customer'),
             'vehicle': Q(vehicle__isnull=False), 'agreement': Q(agreement__isnull=False), 'maintenance': Q(maintenance__isnull=False),
             'transaction': Q(transaction__isnull=False), 'expense_request': Q(expense_request__isnull=False)}
-ENTITY_FK = {'owner': 'party', 'driver': 'party', 'client': 'party', 'vehicle': 'vehicle', 'agreement': 'agreement', 'maintenance': 'maintenance', 'transaction': 'transaction', 'expense_request': 'expense_request'}
+ENTITY_FK = {'garage':'garage', 'employee':'party', 'supplier':'party', 'owner': 'party', 'driver': 'party', 'client': 'party', 'vehicle': 'vehicle', 'agreement': 'agreement', 'maintenance': 'maintenance', 'transaction': 'transaction', 'expense_request': 'expense_request'}
 
 
 def entity_info(att):
     """-> (type, id, name, detail): which record a file belongs to, in words a person recognizes."""
     et = _owner_type(att)
-    if et in ('owner', 'driver', 'client'):
+    if et == 'garage':
+        return et, att.garage_id, att.garage.name, att.garage.garage_id
+    if et in ('owner', 'driver', 'client', 'employee', 'supplier'):
         p = att.party
         return et, p.pk, p.name, p.phone or ''
     if et == 'vehicle':
@@ -447,6 +461,8 @@ def central_list(org, modules_view, modules_edit, *, entity=None, entity_id=None
         allowed = [et for et in allowed if et == entity]
     scope = Q(pk__in=[])
     for et in allowed:
+        if et == 'employee' and 'employees' not in modules_edit:
+            continue
         part = ENTITY_Q[et]
         if entity_id:
             part = part & Q(**{ENTITY_FK[et] + '_id': entity_id})
@@ -483,6 +499,10 @@ def replace(org, user, att, *, filename, data):
     if not created:
         raise err('same_file', 'This is the same file that is already attached')
     try:
+        from ...models import GarageLedgerEntry, PartyLedgerEntry
+        for ledger in (GarageLedgerEntry, PartyLedgerEntry):
+            for entry in ledger.objects.filter(organization=org, evidence=old_id):
+                entry.evidence.add(new)
         delete(org, user, Attachment.objects.get(pk=old_id))
     except (FinanceError, Attachment.DoesNotExist):
         pass

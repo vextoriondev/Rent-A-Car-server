@@ -23,7 +23,7 @@ from .tasin_auth import authorize_org, tasin_auth, notification_admin
 router = Router(auth=tasin_auth)
 BASE = '/orgs/{org_id}/tasin-settings/notify'
 ROLE_MODULE = {'driver': 'drivers', 'owner': 'owners', 'client': 'clients', 'vendor': 'maintenance'}
-CHANNEL_ROLES = ('driver', 'owner', 'client', 'vendor', 'admin')
+CHANNEL_ROLES = ('driver', 'owner', 'client', 'vendor', 'employee', 'admin')
 
 
 def _org(org_id):

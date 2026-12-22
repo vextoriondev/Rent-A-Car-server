@@ -140,7 +140,8 @@ def post_entry(org, party, account, entry_type, delta, on_date, user=None, uniqu
         if existing:
             return existing, False
         raise
-    _sync_counters(party)
+    if party.kind not in ('employee', 'vendor'):
+        _sync_counters(party)
     return entry, True
 
 
@@ -674,6 +675,9 @@ def party_payment(org, party_id, kind, user, amount, on_date, method='Cash', ref
         txn = _post_account_txn(org, user, on_date, 'Expense' if kind == 'owner' else 'Income', 'Owner Payment' if kind == 'owner' else 'Customer Collection',
                           party.name, amount, method, reference, f'{"Payment to owner" if kind == "owner" else "Payment received from client"} {party.name}: {note}',
                           vehicle.registration if vehicle else '', f'{kind}_payment', key and f'{kind}pay-txn:{key}')
+        if created:
+            E.objects.filter(pk=entry.pk).update(transaction=txn)
+            entry.transaction = txn
         if kind == 'customer' and created:
             from . import tasin_invoices                                # money collected at client level settles the invoices too
             tasin_invoices.allocate_collection(org, party, amount, bal, on_date, method, txn.to_account, reference, note)
@@ -1110,8 +1114,8 @@ def reverse_issue_entry(org, entry_id, user, reason):
 
 def expense_summary(org, date_from=None, date_to=None, category=None, vehicle_reg=None):
     """Expense totals by category/vehicle from posted Expense transactions (reversal credits net out)."""
-    qs = AccountTransaction.objects.filter(organization=org, transaction_type='Expense')
-    cr = AccountTransaction.objects.filter(organization=org, transaction_type='Income', source__in=['garage_reversal', 'issue_reversal', 'salary_reversal'])
+    qs = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').exclude(source='office_reversal')
+    cr = AccountTransaction.objects.filter(organization=org, transaction_type='Income', source__in=['garage_reversal', 'issue_reversal', 'salary_reversal', 'office_reversal'])
     for f in (qs, cr):
         pass
     if date_from:
@@ -1120,6 +1124,7 @@ def expense_summary(org, date_from=None, date_to=None, category=None, vehicle_re
         qs, cr = qs.filter(date__lte=date_to), cr.filter(date__lte=date_to)
     if category:
         qs = qs.filter(category=category)
+        cr = cr.filter(category='Reversal: '+category)
     if vehicle_reg:
         qs, cr = qs.filter(vehicle_reg=vehicle_reg), cr.filter(vehicle_reg=vehicle_reg)
     by_cat, by_veh, total = {}, {}, ZERO

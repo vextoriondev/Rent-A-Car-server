@@ -81,6 +81,23 @@ def client_aging(org, balances):
     return result
 
 
+def _operating_movements(org):
+    # Limit settlement exclusions to linked payroll and garage movements.
+    from ..models import GarageLedgerEntry, PartyLedgerEntry
+
+    payroll = PartyLedgerEntry.objects.filter(
+        organization=org, account__in=['employee_salary', 'employee_advance'],
+        transaction__isnull=False,
+    ).filter(Q(source_type__in=['office_pay', 'office_advance', 'office_collect']) |
+             Q(reverses__source_type__in=['office_pay', 'office_advance', 'office_collect']))
+    garage = GarageLedgerEntry.objects.filter(
+        organization=org, side='receivable', transaction__isnull=False,
+    ).filter(Q(transaction__source='office_collect') | Q(reverses__transaction__source='office_collect'))
+    return AccountTransaction.objects.filter(organization=org).exclude(
+        pk__in=payroll.values('transaction_id')
+    ).exclude(pk__in=garage.values('transaction_id'))
+
+
 def accrual_summary(org: Organization):
     """Profit as the business earned it, separate from cash movement.
     revenue  = invoiced amounts + other (non-collection) income
@@ -89,10 +106,10 @@ def accrual_summary(org: Organization):
     from ..models import PartyLedgerEntry as E
     ZERO = D(0)
     invoiced = TasinInvoice.objects.filter(organization=org).exclude(status='Cancelled').aggregate(s=Sum('total_amount'))['s'] or ZERO
-    other_income = AccountTransaction.objects.filter(organization=org, transaction_type='Income').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+    other_income = _operating_movements(org).filter(transaction_type='Income').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
     # a reversed income or expense that was counted is taken out again
     def reversed_amount(kind):
-        return AccountTransaction.objects.filter(organization=org, transaction_type=kind, category__startswith='Reversal: ') \
+        return _operating_movements(org).filter(transaction_type=kind, category__startswith='Reversal: ') \
             .exclude(category__in={f'Reversal: {c}' for c in _SETTLEMENT_CATEGORIES | {'Maintenance'}}).aggregate(s=Sum('amount'))['s'] or ZERO
     other_income -= reversed_amount('Expense')
 
@@ -103,8 +120,13 @@ def accrual_summary(org: Organization):
     rent = accrued('owner_payable')
     salary = accrued('driver_salary')
     maintenance = MaintenanceRecord.objects.filter(organization=org).aggregate(s=Sum('total_cost'))['s'] or ZERO
-    operating = AccountTransaction.objects.filter(organization=org, transaction_type='Expense').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
+    operating = _operating_movements(org).filter(transaction_type='Expense').exclude(category__in=_SETTLEMENT_CATEGORIES)         .exclude(category__startswith='Reversal').aggregate(s=Sum('amount'))['s'] or ZERO
     operating -= reversed_amount('Income')
+    payroll = E.objects.filter(
+        organization=org, account='employee_salary', reversed_by__isnull=True,
+        source_type__in=['office_salary', 'office_bonus', 'office_allowance', 'office_overtime', 'office_deduction'],
+    ).aggregate(s=Sum('delta'))['s'] or ZERO
+    operating += payroll
     revenue = invoiced + other_income
     expenses = rent + salary + maintenance + operating
     return {'basis': 'accrual', 'revenue': float(revenue), 'invoiced': float(invoiced), 'otherIncome': float(other_income),
@@ -437,7 +459,7 @@ def calculate_vehicle_profitability(org: Organization, start_date=None, end_date
 
     spent = {}      # registration -> {'fuel': x, 'other': y}
     skip = _SETTLEMENT_CATEGORIES | {'Maintenance'}
-    rows = in_period(AccountTransaction.objects.filter(organization=org, vehicle_reg__in=regs)).values('vehicle_reg', 'transaction_type', 'category').annotate(s=Sum('amount')).order_by()
+    rows = in_period(_operating_movements(org).filter(vehicle_reg__in=regs)).values('vehicle_reg', 'transaction_type', 'category').annotate(s=Sum('amount')).order_by()
     for r in rows:
         category, sign = r['category'] or '', 1
         if r['transaction_type'] == 'Income' and category.startswith('Reversal: '):
@@ -793,7 +815,7 @@ def get_driver_attendance_register(org: Organization, year: int, month: int):
 def dispatch_duty_trip_sheet(duty: Duty, channel: str = 'SMS', notes: str = ''):
     """Prepare a trip sheet for the driver and hand it to the operator's own WhatsApp / SMS app. The server does not claim to have
     sent anything: the row is recorded as 'Queued' (prepared) because delivery happens outside this system."""
-    phone = normalize_number(duty.driver_phone or (duty.driver.phone if duty.driver else ''))
+    phone = normalize_number(duty.driver.phone if duty.driver_id else duty.driver_phone)
     if not phone:
         raise FinanceError('no_driver_phone', 'The assigned driver has no valid mobile number. Add it to the driver first.')
     message = notes.strip() or (

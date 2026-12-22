@@ -1,3 +1,4 @@
+import hashlib
 import re
 from decimal import Decimal
 from datetime import date, datetime
@@ -12,8 +13,10 @@ from ninja import Router, Schema, Header, Field
 from ninja.errors import HttpError
 from django.utils import timezone
 from .errors import ApiError
+from .office import Opening, openings
+from ..rbac import MODULE_REGISTRY
 from ..models import (
-    Organization, Membership, Party, Vehicle,
+    Organization, Membership, Party, Vehicle, IdempotencyRecord,
     VehicleDetail, PartyDetail, Duty, Garage, MaintenanceRecord,
     VehiclePaper, FinancialAccount, AccountTransaction, SystemAlert, CompanyProfile,
     TasinInvoice, TasinInvoiceItem, TasinInvoicePayment,
@@ -40,7 +43,7 @@ from ..services.files.attachments import profile_map, NO_PHOTO
 from .tasin_auth import tasin_auth
 from ..services import garage as garage_svc
 from ..rbac import (
-    get_user_permissions_payload, get_user_role, check_permission,
+    get_user_permissions_payload, get_user_role, check_permission, has_module_action,
     is_super_admin, is_main_admin, can_admin_grant_permission, normalize_role, ASSIGNABLE_ROLES, PERMISSION_ACTIONS,
     can_admin_manage_target_user, get_user_module_permissions_map,
     MODULE_REGISTRY, ALL_MODULE_KEYS, DEFAULT_ROLE_MODULE_ACTIONS
@@ -110,6 +113,7 @@ class DutyStatusIn(Schema):
     status: Literal['Scheduled', 'Running', 'Completed', 'Cancelled']
 
 class OwnerIn(Schema):
+    openings: list[Opening] = Field(default_factory=list, max_length=50)
     name: str
     phone: str
     alt_mobile: str = ''
@@ -158,6 +162,7 @@ class VehiclePaperIn(Schema):
     document_url: str = ''
 
 class DriverIn(Schema):
+    openings: list[Opening] = Field(default_factory=list, max_length=50)
     email: str = ''
     name: str
     phone: str
@@ -180,6 +185,7 @@ class DriverIn(Schema):
     opening_balance_date: Optional[Date] = None
 
 class ClientIn(Schema):
+    openings: list[Opening] = Field(default_factory=list, max_length=50)
     name: str
     contact_person: str
     phone: str
@@ -205,15 +211,26 @@ class PaymentActionIn(Schema):
     date: Optional[Date] = None
 
 class GarageIn(Schema):
+    openings: list[Opening] = Field(default_factory=list, max_length=50)
     name: str
     contact_person: str = ''
     mobile: str
     email: str = ''
     address: str = ''
     garage_type: Literal['General', 'AC Specialist', 'Body Works', 'Engine', 'Electrical'] = 'General'
-    status: str = 'Active'
+    mechanic: str = Field('', max_length=120)
+    status: Literal['Active','Inactive'] = 'Active'
+
+class RepairItem(Schema):
+    kind: Literal['Part','Labour']
+    name: str = Field(max_length=160)
+    quantity: int = Field(gt=0, le=100000)
+    rate: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
+
 
 class MaintenanceIn(Schema):
+    mechanic: str = Field('',max_length=120)
+    items: list[RepairItem] = Field(default_factory=list,max_length=150)
     started_at: datetime | None = None
     ended_at: datetime | None = None
     vehicle_reg: str
@@ -478,7 +495,7 @@ def connection_status(request):
             'currency': profile.currency,
             'timezone': profile.timezone
         },
-        'total_modules': 15,
+        'total_modules': len(MODULE_REGISTRY),
         'modules': [
             {'id': 1, 'name': 'Dashboard (ড্যাশবোর্ড)'},
             {'id': 2, 'name': 'Owners Management (গাড়ির মালিক ব্যবস্থাপনা)'},
@@ -600,7 +617,8 @@ def create_owner(request, org_id: int, payload: OwnerIn):
             fin.set_opening_balance(org, p, _resolve_actor(request, org), payload.opening_balance_type, payload.opening_balance,
                                     payload.opening_balance_date, payload.opening_balance_direction,
                                     payload.opening_balance_description, payload.opening_balance_reference)
-    return {'id': str(p.pk), 'ownerId': f'OWN-{p.pk:03d}', 'name': p.name, 'success': True}
+        entry_ids = openings(org,request.user,'owner',p,payload.openings)
+    return {'id': str(p.pk), 'ownerId': f'OWN-{p.pk:03d}', 'name': p.name, 'success': True, 'entryIds':entry_ids}
 
 @router.put('/orgs/{org_id}/tasin-owners/{owner_id}')
 def update_owner(request, org_id: int, owner_id: int, payload: OwnerIn):
@@ -920,7 +938,8 @@ def create_driver(request, org_id: int, payload: DriverIn):
             fin.set_opening_balance(org, d, actor, 'salary_due', payload.previous_salary_due, od, description='Previous salary due')
         if payload.previous_fuel_gas_due and payload.previous_fuel_gas_due > 0:
             fin.set_opening_balance(org, d, actor, 'fuel_gas', payload.previous_fuel_gas_due, od, description='Previous fuel/gas due')
-    return {'id': str(d.pk), 'driverId': f'DRV-{d.pk:03d}', 'name': d.name, 'success': True}
+        entry_ids = openings(org,request.user,'driver',d,payload.openings)
+    return {'id': str(d.pk), 'driverId': f'DRV-{d.pk:03d}', 'name': d.name, 'success': True, 'entryIds':entry_ids}
 
 @router.put('/orgs/{org_id}/tasin-drivers/{driver_id}')
 def update_driver(request, org_id: int, driver_id: int, payload: DriverIn):
@@ -1116,7 +1135,8 @@ def create_client(request, org_id: int, payload: ClientIn):
             fin.set_opening_balance(org, c, _resolve_actor(request, org), payload.opening_balance_type, payload.opening_balance,
                                     payload.opening_balance_date, payload.opening_balance_direction,
                                     payload.opening_balance_description, payload.opening_balance_reference)
-    return {'id': str(c.pk), 'clientId': f'CLT-{c.pk:03d}', 'name': c.name, 'success': True}
+        entry_ids = openings(org,request.user,'client',c,payload.openings)
+    return {'id': str(c.pk), 'clientId': f'CLT-{c.pk:03d}', 'name': c.name, 'success': True, 'entryIds':entry_ids}
 
 @router.post('/orgs/{org_id}/tasin-clients/{client_id}/collections')
 def collect_client_payment(request, org_id: int, client_id: int, payload: PaymentActionIn,
@@ -1547,31 +1567,40 @@ def adjust_daily_expense(request, org_id: int, expense_id: int, payload: Expense
 @router.get('/orgs/{org_id}/tasin-garages')
 def list_garages(request, org_id: int):
     org = _get_org(request, org_id)
-    garages = Garage.objects.filter(organization=org)
+    garages = garage_svc.partners(org)
     return [{
         'id': str(g.pk),
         'garageId': g.garage_id,
         'name': g.name,
         'contactPerson': g.contact_person,
         'mobile': g.mobile,
+        'mechanic': g.mechanic,
+        'receivable': float(g.owes or 0),
         'email': g.email,
         'address': g.address,
         'garageType': g.garage_type,
         'status': g.status,
-        'totalBill': float(g.total_bill),
-        'totalPaid': float(g.total_paid),
-        'due': float(g.total_bill - g.total_paid)
+        'totalBill': float(g.billed_amount),
+        'totalPaid': float(g.paid_amount),
+        'due': float(g.balance_due)
     } for g in garages]
 
 @router.post('/orgs/{org_id}/tasin-garages')
+@transaction.atomic
 def create_garage(request, org_id: int, payload: GarageIn):
     org = _get_org(request, org_id)
     _check_email(payload.email)
+    Organization.objects.select_for_update().get(pk=org.pk)
+    if not payload.name.strip() or not payload.mobile.strip() or len(payload.name.strip()) > 180 or len(payload.mobile.strip()) > 40:
+        raise ApiError(422, 'Enter a garage name and mobile number.')
+    if Garage.objects.filter(organization=org,name__iexact=payload.name.strip()).exists():
+        raise ApiError(409, 'Garage already exists. Select the registered garage.')
     count = Garage.objects.filter(organization=org).count() + 1
     g = Garage.objects.create(
         organization=org,
         garage_id=f'GRG-{count:03d}',
         name=payload.name.strip(),
+        mechanic=payload.mechanic.strip(),
         contact_person=payload.contact_person.strip(),
         mobile=payload.mobile.strip(),
         email=payload.email.strip(),
@@ -1579,7 +1608,8 @@ def create_garage(request, org_id: int, payload: GarageIn):
         garage_type=payload.garage_type,
         status=payload.status
     )
-    return {'id': str(g.pk), 'garageId': g.garage_id, 'name': g.name, 'success': True}
+    entry_ids = openings(org,request.user,'garage',g,payload.openings)
+    return {'id': str(g.pk), 'garageId': g.garage_id, 'name': g.name, 'entryIds':entry_ids, 'success': True}
 
 @router.post('/orgs/{org_id}/tasin-garages/{garage_id}/payments')
 def record_garage_payment(request, org_id: int, garage_id: int, payload: PaymentActionIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
@@ -1587,9 +1617,12 @@ def record_garage_payment(request, org_id: int, garage_id: int, payload: Payment
     entry, outstanding, _ = garage_svc.pay_garage(org, garage_id, _resolve_actor(request, org), payload.amount, payload.date or date.today(),
                                                    payload.payment_method, payload.reference, payload.note, key=(idem or '')[:80] or None)
     g = Garage.objects.get(pk=garage_id)
-    return {'success': True, 'garage': g.name, 'amountPaid': float(payload.amount), 'remainingDue': float(outstanding)}
+    return {'success': True, 'garage': g.name, 'entryId': entry.pk, 'amountPaid': float(payload.amount), 'remainingDue': float(outstanding)}
 
 class GarageContactIn(Schema):
+    mechanic: str | None = Field(None,max_length=120)
+    address: str | None = None
+    contact_person: str | None = Field(None,max_length=180)
     mobile: str
     email: str = ''
 
@@ -1606,7 +1639,12 @@ def update_garage_contact(request, org_id: int, garage_id: int, payload: GarageC
     if not g: raise ApiError(404, 'Garage not found')
     _check_email(payload.email)
     g.mobile, g.email = payload.mobile.strip(), payload.email.strip()
-    g.save(update_fields=['mobile', 'email'])
+    fields = ['mobile','email']
+    for field in ('mechanic','address','contact_person'):
+        if getattr(payload,field) is not None:
+            setattr(g,field,getattr(payload,field).strip())
+            fields.append(field)
+    g.save(update_fields=fields)
     return {'id': str(g.pk), 'mobile': g.mobile, 'email': g.email, 'success': True}
 
 
@@ -1620,6 +1658,13 @@ def delete_garage(request, org_id: int, garage_id: int):
     return {'id': str(g.pk), 'status': 'Inactive', 'success': True}
 
 def _check_costs(payload):
+    if payload.items:
+        if any(not item.name.strip() for item in payload.items):
+            raise ApiError(422, 'Enter a name for every repair item.')
+        payload.parts_cost = sum((i.quantity*i.rate for i in payload.items if i.kind=='Part'),D(0))
+        payload.labour_cost = sum((i.quantity*i.rate for i in payload.items if i.kind=='Labour'),D(0))
+    if payload.parts_cost + payload.labour_cost >= 10**10:
+        raise ApiError(422, 'Repair total is too large.')
     if payload.labour_cost < 0 or payload.parts_cost < 0:
         raise fin.FinanceError('invalid_amount', 'Costs cannot be negative')
 
@@ -1643,6 +1688,7 @@ def list_maintenance(request, org_id: int):
         'maintenanceId': m.maintenance_id,
         'vehicleReg': m.vehicle_reg,
         'garageName': m.garage_name,
+        'garageId': m.garage_id, 'items':m.items, 'mechanic':m.mechanic,
         'date': m.date.isoformat(),
         'startedAt': trips.stamp(m.started_at), 'endedAt': trips.stamp(m.ended_at),
         'problemDescription': m.problem_description,
@@ -1672,12 +1718,30 @@ def _require_not_paid(org, garage, reduction):
 
 @router.post('/orgs/{org_id}/tasin-maintenance')
 @transaction.atomic
-def create_maintenance(request, org_id: int, payload: MaintenanceIn):
+def create_maintenance(request, org_id: int, payload: MaintenanceIn, idem: Optional[str] = Header(None, alias='Idempotency-Key')):
     org = _get_org(request, org_id)
     custom_purpose = _clean_purpose(payload)
     _check_costs(payload)
     total = payload.labour_cost + payload.parts_cost
-    count = MaintenanceRecord.objects.filter(organization=org).count() + 1
+    Organization.objects.select_for_update().get(pk=org.pk)
+    submission = None
+    if idem:
+        if len(idem) > 100:
+            raise ApiError(422, 'Invalid submission key.')
+        digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+        submission, created = IdempotencyRecord.objects.get_or_create(
+            organization=org, action='maintenance.create', key=idem,
+            defaults={'payload_hash':digest, 'object_id':0})
+        if not created:
+            previous = MaintenanceRecord.objects.filter(organization=org, pk=submission.object_id).first()
+            if submission.payload_hash != digest or not previous:
+                raise ApiError(409, 'This submission was already processed. Check the job history.')
+            return {'id':str(previous.pk), 'maintenanceId':previous.maintenance_id,
+                    'totalCost':float(previous.total_cost), 'success':True}
+    records = MaintenanceRecord.objects.filter(organization=org)
+    count = records.count() + 1
+    while records.filter(maintenance_id=f'MNT-{count:03d}').exists():
+        count += 1
     start, end = trips.interval(payload.started_at, payload.ended_at, payload.date)
     m = MaintenanceRecord.objects.create(
         organization=org,
@@ -1692,6 +1756,7 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
         custom_purpose=custom_purpose,
         parts_details=payload.parts_details.strip(),
         labour_cost=payload.labour_cost,
+        mechanic=payload.mechanic.strip(), items=[i.model_dump(mode='json') for i in payload.items],
         parts_cost=payload.parts_cost,
         total_cost=total,
         expected_delivery=payload.expected_delivery,
@@ -1719,6 +1784,9 @@ def create_maintenance(request, org_id: int, payload: MaintenanceIn):
             det.mobil_count += 1
             det.last_mobil_date = payload.date
         det.save()
+    if submission:
+        submission.object_id = m.pk
+        submission.save(update_fields=['object_id'])
     return {'id': str(m.pk), 'maintenanceId': m.maintenance_id, 'totalCost': float(m.total_cost), 'success': True}
 
 @router.put('/orgs/{org_id}/tasin-maintenance/{mnt_id}')
@@ -1731,6 +1799,15 @@ def update_maintenance(request, org_id: int, mnt_id: int, payload: MaintenanceIn
         m = MaintenanceRecord.objects.select_for_update().filter(pk=mnt_id, organization=org).first()
         if not m: raise ApiError(404, 'Maintenance record not found')
         stock = _stock_parts_cost(m)
+        if 'mechanic' in payload.model_fields_set:
+            m.mechanic = payload.mechanic.strip()
+        if 'items' in payload.model_fields_set:
+            m.items = [i.model_dump(mode='json') for i in payload.items]
+        if m.items:
+            if 'items' not in payload.model_fields_set and (payload.parts_cost != m.parts_cost or payload.labour_cost != m.labour_cost):
+                raise ApiError(409,'Edit itemized charges to change the bill.')
+            if 'items' in payload.model_fields_set:
+                payload.parts_cost += stock
         if payload.parts_cost < stock:
             raise fin.FinanceError('parts_below_issued', f'Parts cost cannot be lower than the ৳{stock} already issued from stock')
         old_total = m.total_cost
@@ -1987,18 +2064,19 @@ def due_collection_summary(request, org_id: int):
         })
 
     # 4. Garages
-    garages = Garage.objects.filter(organization=org)
+    garages = garage_svc.partners(org)
     garage_dues = []
     for g in garages:
-        rem = max(D(0), g.total_bill - g.total_paid)
+        rem = max(D(0), g.balance_due)
         garage_dues.append({
             'id': str(g.pk),
             'name': g.name,
             'contactPerson': g.contact_person,
             'mobile': g.mobile,
             'garageType': g.garage_type,
-            'totalBill': float(g.total_bill),
-            'paid': float(g.total_paid),
+            'totalBill': float(g.billed_amount),
+            'receivable': float(g.owes or 0),
+            'paid': float(g.paid_amount),
             'remaining': float(rem)
         })
 
@@ -2006,18 +2084,38 @@ def due_collection_summary(request, org_id: int):
     total_own = sum(x['remaining'] for x in owner_dues)
     total_drv = sum(x['remaining'] for x in driver_dues)
     total_grg = sum(x['remaining'] for x in garage_dues)
+    garage_rec = sum(x['receivable'] for x in garage_dues)
+    employees = None
+    if all(has_module_action(request.user, org, 'employees', action) for action in ('view', 'approve')):
+        employees = [
+            {'id': str(row['party_id']), 'name': row['party__name'],
+             'payable': float(row['payable'] or 0), 'receivable': float(row['receivable'] or 0)}
+            for row in fin.E.objects.filter(
+                organization=org, party__organization=org, party__kind='employee',
+                account__in=['employee_salary', 'employee_advance'],
+            ).values('party_id', 'party__name').annotate(
+                payable=Sum('delta', filter=Q(account='employee_salary')),
+                receivable=Sum('delta', filter=Q(account='employee_advance')),
+            ).order_by('party__name', 'party_id')
+        ]
+    employee_pay = sum(x['payable'] for x in employees or [])
+    employee_rec = sum(x['receivable'] for x in employees or [])
 
     return {
         'clients': client_dues,
         'owners': owner_dues,
         'drivers': driver_dues,
         'garages': garage_dues,
+        'employees': employees,
         'totals': {
             'customerReceivable': total_rec,
             'ownerPayable': total_own,
             'driverPayable': total_drv,
             'garagePayable': total_grg,
-            'totalDue': total_rec + total_own + total_drv + total_grg
+            'garageReceivable': garage_rec,
+            'employeePayable': employee_pay if employees is not None else None,
+            'employeeReceivable': employee_rec if employees is not None else None,
+            'totalDue': total_rec + total_own + total_drv + total_grg + garage_rec + employee_pay + employee_rec
         }
     }
 

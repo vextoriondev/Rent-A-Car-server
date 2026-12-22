@@ -33,7 +33,7 @@ from .email_resend import configured, send_email, provider_name
 log = logging.getLogger(__name__)
 ROLE_OF_KIND = {'driver': 'driver', 'owner': 'owner', 'customer': 'client'}
 CATEGORY_DEFAULTS = {'fuel': True, 'custom': True, 'reversal': True, 'noncash': True}
-ROLES = ('driver', 'owner', 'client', 'vendor', 'admin')
+ROLES = ('driver', 'owner', 'client', 'vendor', 'employee', 'admin')
 STALE_AFTER = timedelta(minutes=5)
 
 _batch = contextvars.ContextVar('fin_notify_batch', default=None)
@@ -185,7 +185,7 @@ def _template_key(ev):
         return 'client.received' if ev.role == 'client' else 'party.received'
     if ev.role == 'driver':
         return {'driver_salary': 'driver.salary', 'driver_advance': 'driver.advance', 'driver_fuel': 'driver.fuel'}.get(ev.kind, 'driver.paid')
-    return {'owner': 'owner.paid', 'client': 'client.paid', 'vendor': 'vendor.paid'}.get(ev.role, 'driver.paid')
+    return {'owner': 'owner.paid', 'client': 'client.paid', 'vendor': 'vendor.paid', 'employee': 'employee.paid'}.get(ev.role, 'driver.paid')
 
 
 DIRECTION_LABEL = {'paid': 'Paid', 'received': 'Received', 'noncash': 'Recorded (no money moved)', 'reversed': 'Reversed',

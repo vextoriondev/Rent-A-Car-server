@@ -20,7 +20,7 @@ from .tasin_auth import authorize_org, tasin_auth
 
 router = Router(auth=tasin_auth)
 
-ROUTE_ENTITY = {'tasin-owners': 'owner', 'tasin-drivers': 'driver', 'tasin-clients': 'client', 'tasin-vehicles': 'vehicle',
+ROUTE_ENTITY = {'employees':'employee', 'suppliers':'supplier', 'tasin-garages':'garage', 'tasin-owners': 'owner', 'tasin-drivers': 'driver', 'tasin-clients': 'client', 'tasin-vehicles': 'vehicle',
                 'tasin-agreements': 'agreement', 'tasin-maintenance': 'maintenance', 'tasin-transactions': 'transaction', 'expense-requests': 'expense_request'}
 
 
@@ -43,7 +43,7 @@ def _view_allowed(user, org, att):
     """View permission on the record's module; identity papers (NID, passport, licence) additionally need edit permission."""
     module = svc.module_for(att)
     authorize_org(user, org, module, 'view')
-    if att.category in svc.SENSITIVE_CATEGORIES and not _can_edit(user, org, module):
+    if (att.category in svc.SENSITIVE_CATEGORIES or (module == 'employees' and att.kind != 'profile')) and not _can_edit(user, org, module):
         raise FinanceError('forbidden', 'Identity documents are restricted to users who can edit this record', status=403)
 
 
@@ -67,8 +67,20 @@ def _make_entity_routes(prefix, entity_type):
 
     @router.post(f'/orgs/{{org_id}}/{prefix}/{{pk}}/files', operation_id=f'upload_files_{entity_type}')
     def upload_files(request, org_id: int, pk: int, files: List[UploadedFile] = File(...), kind: str = Form('document'),
-                     category: str = Form(''), description: str = Form(''), idem: Optional[str] = Header(None, alias='Idempotency-Key')):
+                     category: str = Form(''), description: str = Form(''), entry_id: int = Form(0), idem: Optional[str] = Header(None, alias='Idempotency-Key')):
         org = _org(org_id)
+        entry = None
+        if entity_type == 'employee' and kind != 'profile':
+            authorize_org(request.user, org, 'employees', 'edit')
+        if entry_id:
+            from ..models import GarageLedgerEntry, PartyLedgerEntry
+            field, obj = svc.get_entity(org, entity_type, pk)
+            if field not in ('party', 'garage') or kind != 'document':
+                raise FinanceError('invalid_target', 'Select a ledger entry for this document.')
+            table = GarageLedgerEntry if field == 'garage' else PartyLedgerEntry
+            entry = table.objects.filter(organization=org, pk=entry_id, **{field: obj}).first()
+            if not entry:
+                raise FinanceError('not_found', 'Ledger entry not found', status=404)
         lim = svc.limits()
         if len(files) > lim['files']:
             raise FinanceError('too_many_files', f'At most {lim["files"]} files per upload', status=413)
@@ -81,6 +93,8 @@ def _make_entity_routes(prefix, entity_type):
             try:
                 att, created = svc.upload(org, request.user, entity_type, pk, filename=f.name, data=f.read(), kind=kind, category=category,
                                           description=description, upload_key=f'{idem}:{i}' if idem else '')
+                if entry:
+                    entry.evidence.add(att)
                 d = svc.to_dict(att, org.pk)
                 d['duplicate'] = not created
                 items.append(d)

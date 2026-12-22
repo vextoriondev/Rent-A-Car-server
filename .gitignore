@@ -23,7 +23,9 @@ node_modules/
 # local manual testing with real SMS (holds the encrypted key and real request count)
 local_sms_test.sqlite3*
 .local-run/
-db.sqlite3.before-local-sms-test.bak
+db.sqlite3.*.bak
+*.dump
+*.dump.dpapi
 
 # QA demo workspace (persistent, local only)
 demo_workspace.sqlite3*

@@ -10,12 +10,17 @@ class GarageLedgerEntry(models.Model):
     """Append-only payable ledger per garage. `delta` > 0 means we owe the garage more (bill), < 0 means we paid/credited.
     The legacy Garage.total_bill / total_paid are caches rewritten from this table."""
     class EntryType(models.TextChoices):
+        OPENING = 'opening', 'Opening balance'
+        RECEIPT = 'receipt', 'Receipt'
         BILL = 'bill', 'Bill (maintenance work)'
         ADJUSTMENT = 'adjustment', 'Bill adjustment'
         PAYMENT = 'payment', 'Payment'
         REVERSAL = 'reversal', 'Reversal'
         LEGACY = 'legacy', 'Migrated legacy balance'
 
+    transaction = models.ForeignKey('rentals.AccountTransaction', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    evidence = models.ManyToManyField('rentals.Attachment', blank=True, related_name='+')
+    side = models.CharField(max_length=12, choices=[('payable', 'Payable'), ('receivable', 'Receivable')], default='payable', db_default='payable')
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='garage_ledger')
     garage = models.ForeignKey('rentals.Garage', on_delete=models.PROTECT, related_name='ledger_entries')
     entry_type = models.CharField(max_length=12, choices=EntryType.choices)

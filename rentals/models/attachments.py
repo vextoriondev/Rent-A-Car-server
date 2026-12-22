@@ -14,7 +14,7 @@ from .finance import TasinAgreement
 from .tasin import MaintenanceRecord, AccountTransaction
 from .expense_requests import ExpenseRequest
 
-OWNER_FIELDS = ('party', 'vehicle', 'agreement', 'maintenance', 'transaction', 'expense_request')
+OWNER_FIELDS = ('garage', 'party', 'vehicle', 'agreement', 'maintenance', 'transaction', 'expense_request')
 
 
 class Attachment(models.Model):
@@ -32,6 +32,7 @@ class Attachment(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='attachments')
     # exactly one of these is set (CheckConstraint below); owner/driver/client files hang on the Party row
+    garage = models.ForeignKey('rentals.Garage', null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
     party = models.ForeignKey(Party, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
     vehicle = models.ForeignKey(Vehicle, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
     agreement = models.ForeignKey(TasinAgreement, null=True, blank=True, on_delete=models.CASCADE, related_name='attachments')
@@ -79,12 +80,13 @@ class Attachment(models.Model):
         ]
         constraints = [
             models.CheckConstraint(name='attachment_exactly_one_owner', condition=(
-                Q(party__isnull=False, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=False, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=False, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=False, transaction__isnull=True, expense_request__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=False, expense_request__isnull=True)
-                | Q(party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=False))),
+                Q(garage__isnull=False, party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=False, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=True, vehicle__isnull=False, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=True, vehicle__isnull=True, agreement__isnull=False, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=False, transaction__isnull=True, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=False, expense_request__isnull=True)
+                | Q(garage__isnull=True, party__isnull=True, vehicle__isnull=True, agreement__isnull=True, maintenance__isnull=True, transaction__isnull=True, expense_request__isnull=False))),
             # one profile picture per person / per vehicle, enforced by the database
             models.UniqueConstraint(fields=['party'], condition=Q(kind='profile'), name='uniq_profile_per_party'),
             models.UniqueConstraint(fields=['vehicle'], condition=Q(kind='profile'), name='uniq_profile_per_vehicle'),

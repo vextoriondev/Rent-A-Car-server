@@ -138,6 +138,7 @@ class Garage(models.Model):
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='garages')
     garage_id = models.CharField(max_length=32, db_index=True) # e.g. GRG-001
     name = models.CharField(max_length=180)
+    mechanic = models.CharField(max_length=120, blank=True, default='', db_default='')
     contact_person = models.CharField(max_length=180, blank=True, default='')
     mobile = models.CharField(max_length=40)
     email = models.EmailField(blank=True, default='')
@@ -172,6 +173,8 @@ class MaintenanceRecord(models.Model):
     problem_description = models.TextField()
     service_type = models.CharField(max_length=40, choices=CATEGORY_CHOICES, default='General Service')
     custom_purpose = models.CharField(max_length=120, blank=True, default='')  # user-typed purpose when service_type == 'Custom'
+    items = models.JSONField(default=list, db_default=[], blank=True)
+    mechanic = models.CharField(max_length=120, blank=True, default='', db_default='')
     parts_details = models.TextField(blank=True, default='')
     labour_cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     parts_cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
