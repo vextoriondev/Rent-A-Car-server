@@ -1,7 +1,6 @@
 import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
@@ -17,28 +16,18 @@ from rentals.models import (
 
 D = Decimal
 
+from ..demo_guard import require_local_demo
+
+
 class Command(BaseCommand):
     help = 'Seeds realistic synthetic demo data for TASIN ENTERPRISE across all modules safely.'
 
     def add_arguments(self, parser):
-        parser.add_argument('--allow-production-demo-org', action='store_true',
-                            help='Explicitly allow seeding demo data into an isolated DEMO organization in production.')
         parser.add_argument('--org-name', default='TASIN ENTERPRISE (TEST)',
                             help='Organization name for demo records.')
 
     def handle(self, *args, **options):
-        db_host = settings.DATABASES['default'].get('HOST', '')
-        is_production = 'neon.tech' in db_host or 'railway' in db_host
-
-        # SAFETY GUARD: Fail-closed if production database is detected without explicit flag
-        if is_production and not options['allow_production_demo_org']:
-            raise CommandError(
-                "SAFETY GUARD BLOCKED: Active database appears to be production Neon/Railway ("
-                f"{db_host}). Refusing to insert synthetic demo data. "
-                "To test safely, use local test database (e.g., $env:USE_SQLITE='1') or provide "
-                "--allow-production-demo-org with an isolated test org name."
-            )
-
+        require_local_demo()
         org_name = options['org_name']
         self.stdout.write(self.style.NOTICE(f"Seeding synthetic demo data into organization: '{org_name}'..."))
 

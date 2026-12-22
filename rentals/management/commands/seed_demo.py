@@ -5,12 +5,16 @@ from django.core.management.base import BaseCommand,CommandError
 from rentals.models import Organization,Membership,Party,Vehicle,Agreement,Obligation
 from rentals import services
 
+from ..demo_guard import require_local_demo
+
+
 class Command(BaseCommand):
     help='Seed one reproducible worked example (customer 30,000 / owner 12,000 / driver 5,000 due) for an existing user, in the current month unless --month says otherwise.'
     def add_arguments(self,parser):
         parser.add_argument('--username',required=True)
         parser.add_argument('--month',default='',help='YYYY-MM to seed; default is the current month, so a fresh demo is not months out of date')
     def handle(self,*args,**options):
+        require_local_demo()
         user=get_user_model().objects.filter(username=options['username']).first()
         if not user:raise CommandError('Create the user first with createsuperuser')
         try:month=date.fromisoformat(options['month']+'-01') if options['month'] else date.today().replace(day=1)

@@ -8,6 +8,9 @@ from rentals.models import (
     CustomReminder, TripDispatch, PrivateDocument
 )
 
+from ..demo_guard import require_local_demo
+
+
 class Command(BaseCommand):
     help = 'Safely deletes only synthetic test records created by seed_tasin_demo.'
 
@@ -18,6 +21,7 @@ class Command(BaseCommand):
                             help='Confirm deletion of synthetic test organization and its records.')
 
     def handle(self, *args, **options):
+        require_local_demo()
         org_name = options['org_name']
         if not options['confirm']:
             raise CommandError(

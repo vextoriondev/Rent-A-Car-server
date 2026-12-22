@@ -10,6 +10,9 @@ from rentals.models import (
 
 D = Decimal
 
+from ..demo_guard import require_local_demo
+
+
 class Command(BaseCommand):
     help = 'Seeds TASIN ENTERPRISE complete data across all 15 modules.'
 
@@ -18,6 +21,7 @@ class Command(BaseCommand):
         parser.add_argument('--password', default='admin1234')
 
     def handle(self, *args, **options):
+        require_local_demo()
         username = options['username']
         password = options['password']
 
