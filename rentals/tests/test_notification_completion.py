@@ -1,6 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
-import smtplib
+from base64 import urlsafe_b64decode
+from email import message_from_bytes
+from email.policy import default
+from io import BytesIO
+import json
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
@@ -352,110 +357,77 @@ class TransactionCoverage(base.Base):
         self.assertEqual(cfg.requests_used, 6)
 
 
-@override_settings(EMAIL_FROM_ADDRESS='sender@gmail.com', GMAIL_APP_PASSWORD='test-only')
+@override_settings(EMAIL_FROM_ADDRESS='sender@gmail.com', GMAIL_CLIENT_ID='client', GMAIL_CLIENT_SECRET='secret',
+                   GMAIL_REFRESH_TOKEN='offline')
 class GmailTests(SimpleTestCase):
-    @override_settings(GMAIL_SMTP_PORT=465)
-    @patch('smtplib.SMTP')
-    @patch('smtplib.SMTP_SSL')
-    def test_alternate_port_still_requires_verified_tls(self, primary, alternate):
-        import ssl
-        primary.side_effect = ssl.SSLCertVerificationError('issuer unavailable')
-        smtp = alternate.return_value
-        smtp.starttls.side_effect = ssl.SSLCertVerificationError('issuer unavailable')
-        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertFalse(result.sent)
-        self.assertIn('certificate', result.error)
-        context = smtp.starttls.call_args.kwargs['context']
-        self.assertTrue(context.check_hostname)
-        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
-        smtp.login.assert_not_called()
-        smtp.send_message.assert_not_called()
+    def setUp(self):
+        self.enterContext(patch.object(email_resend, '_access_token', ''))
+        self.enterContext(patch.object(email_resend, '_expires', 0))
+        self.http = self.enterContext(patch.object(email_resend._google, 'open'))
 
-    @override_settings(GMAIL_SMTP_PORT=465)
-    @patch('smtplib.SMTP')
-    @patch('smtplib.SMTP_SSL', side_effect=TimeoutError('do-not-log'))
-    def test_connect_timeout_uses_starttls_once(self, primary, alternate):
-        with self.assertLogs(email_resend.__name__, 'WARNING') as logs:
-            result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertEqual((result.sent, result.code), (True, '250'))
-        self.assertNotIn('do-not-log', str(logs.output))
-        self.assertIn('port=465', str(logs.output))
-        self.assertEqual(alternate.call_args.args, ('smtp.gmail.com', 587))
-        smtp = alternate.return_value
-        self.assertTrue(smtp.starttls.call_args.kwargs['context'].check_hostname)
-        smtp.login.assert_called_once()
-        smtp.send_message.assert_called_once()
+    def response(self, **data):
+        return BytesIO(json.dumps(data).encode())
 
-    @override_settings(GMAIL_SMTP_PORT=587)
-    @patch('smtplib.SMTP_SSL')
-    @patch('smtplib.SMTP', side_effect=ConnectionRefusedError())
-    def test_starttls_port_unreachable_uses_verified_tls(self, primary, alternate):
-        self.assertTrue(email_resend.send_email('receiver@example.test', 'Notice', 'Text').sent)
-        self.assertTrue(alternate.call_args.kwargs['context'].check_hostname)
-        alternate.return_value.send_message.assert_called_once()
+    def error(self, status, reason='invalid_grant'):
+        return HTTPError('https://example.invalid', status, 'redact-me', {},
+                         self.response(error={'errors': [{'reason': reason}]}))
 
-    @override_settings(GMAIL_SMTP_PORT=465)
-    @patch('smtplib.SMTP', side_effect=TimeoutError())
-    @patch('smtplib.SMTP_SSL', side_effect=TimeoutError())
-    def test_both_ports_timeout_before_authentication(self, primary, alternate):
-        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertTrue(result.temporary)
-        self.assertFalse(result.uncertain)
-        self.assertIn('timed out', result.error)
-        self.assertEqual((primary.call_count, alternate.call_count), (1, 1))
+    def token(self, value='access', expires=3600):
+        return self.response(access_token=value, expires_in=expires)
 
-    @override_settings(GMAIL_SMTP_PORT=465)
-    @patch('smtplib.SMTP')
-    @patch('smtplib.SMTP_SSL')
-    def test_no_fallback_after_login_or_uncertain_submission(self, primary, alternate):
-        smtp = primary.return_value
-        smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b'private')
-        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertFalse(result.temporary)
-        self.assertEqual(result.code, '535')
-        smtp.login.side_effect = None
-        smtp.send_message.side_effect = TimeoutError()
-        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertTrue(result.uncertain)
-        self.assertFalse(result.temporary)
-        smtp.send_message.assert_called_once()
-        alternate.assert_not_called()
+    def send(self):
+        return email_resend.send_email('receiver@example.test', 'Notice', 'Text', '<b>Text</b>', 'contact@example.test')
 
-    @override_settings(GMAIL_SMTP_PORT=587)
-    @patch('smtplib.SMTP')
-    def test_starttls_before_login(self, connect):
-        smtp = connect.return_value
-        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
-        self.assertTrue(result.sent)
-        self.assertEqual(connect.call_args.args, ('smtp.gmail.com', 587))
-        self.assertTrue(smtp.starttls.call_args.kwargs['context'].check_hostname)
-        self.assertEqual([call[0] for call in smtp.method_calls][:4], ['ehlo', 'starttls', 'login', 'send_message'])
-        smtp.reset_mock()
-        smtp.starttls.side_effect = smtplib.SMTPNotSupportedError('Unavailable')
-        self.assertFalse(email_resend.send_email('receiver@example.test', 'Notice', 'Text').sent)
-        smtp.login.assert_not_called()
-        smtp.send_message.assert_not_called()
+    def test_mime_and_access_cache(self):
+        self.http.side_effect = [self.token(), self.response(id='first'), self.response(id='second')]
+        self.assertEqual(self.send().message_id, 'first')
+        self.assertEqual(self.send().code, '200')
+        auth, send, again = [c.args[0] for c in self.http.call_args_list]
+        self.assertEqual(auth.full_url, 'https://oauth2.googleapis.com/token')
+        self.assertIn(b'grant_type=refresh_token', auth.data)
+        self.assertEqual(send.full_url, 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send')
+        self.assertEqual(again.get_header('Authorization'), 'Bearer access')
+        message = message_from_bytes(urlsafe_b64decode(json.loads(send.data)['raw']), policy=default)
+        self.assertEqual(message['To'], 'receiver@example.test')
+        self.assertEqual(message['Reply-To'], 'contact@example.test')
+        self.assertEqual([p.get_content_type() for p in message.iter_parts()], ['text/plain', 'text/html'])
 
-    @override_settings(GMAIL_SMTP_PORT=465)
-    @patch('smtplib.SMTP_SSL')
-    def test_multipart_single_recipient_and_failures(self, connect):
-        smtp = connect.return_value
-        def send():
-            return email_resend.send_email('receiver@example.test', 'Notice', 'Text', '<b>Text</b>')
-        self.assertTrue(send().sent)
-        self.assertEqual(connect.call_args.args, ('smtp.gmail.com', 465))
-        self.assertTrue(connect.call_args.kwargs['context'].check_hostname)
-        self.assertEqual(smtp.send_message.call_args.kwargs['to_addrs'], ['receiver@example.test'])
-        self.assertEqual([p.get_content_type() for p in smtp.send_message.call_args.args[0].iter_parts()],
-                         ['text/plain', 'text/html'])
-        smtp.send_message.side_effect = TimeoutError()
-        self.assertTrue(send().uncertain)
-        smtp.send_message.side_effect = smtplib.SMTPDataError(451, b'Temporary')
-        self.assertTrue(send().temporary)
-        smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b'test-only')
-        error = send()
-        self.assertFalse(error.sent)
-        self.assertNotIn('test-only', error.error)
+    def test_expiry_and_401_reauth_once(self):
+        self.http.side_effect = [self.token(expires=1), self.response(id='first'), self.token('second'),
+                                 self.error(401), self.token('third'), self.error(401)]
+        self.assertTrue(self.send().sent)
+        result = self.send()
+        self.assertFalse(result.sent or result.temporary)
+        self.assertEqual(self.http.call_count, 6)
+        self.assertEqual(self.http.call_args.args[0].get_header('Authorization'), 'Bearer third')
+        self.assertEqual(self.http.call_args_list[3].args[0].data, self.http.call_args.args[0].data)
+
+    def test_refresh_errors_before_submission(self):
+        self.http.side_effect = [self.error(400), TimeoutError(), self.error(503)]
+        result = self.send()
+        self.assertFalse(result.temporary or result.uncertain)
+        self.assertNotIn('redact-me', result.error)
+        self.assertTrue(self.send().temporary)
+        self.assertTrue(self.send().temporary)
+        self.assertTrue(all(c.args[0].full_url == email_resend._TOKEN_URL for c in self.http.call_args_list))
+
+    def test_throttling_and_uncertain_acceptance(self):
+        self.http.side_effect = [self.token(), self.error(429), self.error(403, 'userRateLimitExceeded'),
+                                 self.error(403), TimeoutError(), self.error(503), self.response(), BytesIO(b'bad')]
+        self.assertTrue(self.send().temporary)
+        self.assertTrue(self.send().temporary)
+        self.assertFalse(self.send().temporary)
+        for _ in range(4):
+            result = self.send()
+            self.assertTrue(result.uncertain)
+            self.assertFalse(result.temporary)
+        self.assertEqual(self.http.call_count, 8)
+
+    def test_missing_grant_and_multiple_recipients(self):
+        with override_settings(GMAIL_REFRESH_TOKEN=''):
+            self.assertFalse(self.send().sent)
+        self.assertFalse(email_resend.send_email('a@example.org,b@example.org', 'Test', 'Text').sent)
+        self.http.assert_not_called()
 
 
 @override_settings(NOTICE_DELIVERY='off')

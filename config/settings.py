@@ -93,13 +93,15 @@ ALPHA_SMS_API_KEY = os.environ.get('ALPHA_SMS_API_KEY','')   # Alpha SMS key; en
 
 # Financial outbox delivery: worker (Railway), thread (local), inline (tests), off (no dispatch).
 NOTICE_DELIVERY = os.environ.get('NOTICE_DELIVERY') or ('inline' if 'test' in sys.argv else 'thread')
-GMAIL_APP_PASSWORD = os.environ.get('GMAIL_APP_PASSWORD', '').replace(' ', '')
-GMAIL_SMTP_PORT = int(os.environ.get('GMAIL_SMTP_PORT', '465'))
+GMAIL_CLIENT_ID = os.environ.get('GMAIL_CLIENT_ID', '').strip()
+GMAIL_CLIENT_SECRET = os.environ.get('GMAIL_CLIENT_SECRET', '').strip()
+GMAIL_REFRESH_TOKEN = os.environ.get('GMAIL_REFRESH_TOKEN', '').strip()
 NOTIFY_ORG_ID = os.environ.get('NOTIFY_ORG_ID', '').strip()
 NOTIFY_ADMIN_PHONE = os.environ.get('NOTIFY_ADMIN_PHONE', '').strip()
 NOTIFY_ADMIN_EMAIL = os.environ.get('NOTIFY_ADMIN_EMAIL', '').strip()
 if 'test' in sys.argv:
-    EMAIL_FROM_ADDRESS = RESEND_API_KEY = ALPHA_SMS_API_KEY = GMAIL_APP_PASSWORD = ''
+    EMAIL_FROM_ADDRESS = RESEND_API_KEY = ALPHA_SMS_API_KEY = ''
+    GMAIL_CLIENT_ID = GMAIL_CLIENT_SECRET = GMAIL_REFRESH_TOKEN = ''
     NOTIFY_ORG_ID = NOTIFY_ADMIN_PHONE = NOTIFY_ADMIN_EMAIL = ''
     SMS_LIVE_ALLOWED = False
 

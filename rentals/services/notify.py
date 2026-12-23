@@ -16,7 +16,7 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 from ..i18n import has_code, translate
 from ..models import NotificationDelivery, NotificationOutbox, OrgSettings
-from .email_resend import send_email
+from .email_resend import gmail_configured, send_email
 
 log = logging.getLogger(__name__)
 CHANNELS=('sms','email')
@@ -73,7 +73,7 @@ def deliver(delivery_id):
         d.state=D.SENDING;d.attempts+=1;d.save(update_fields=['state','attempts','updated_at'])
     title,text=render(d.outbox,d)
     # Legacy notices must never bypass the workspace or the Gmail sending mode.
-    if settings.NOTIFY_ORG_ID or settings.GMAIL_APP_PASSWORD:
+    if settings.NOTIFY_ORG_ID or gmail_configured():
         result = SendResult(False, 'none', error='Legacy delivery disabled. Use financial notification settings.')
     else:
         result=send_email(d.to_address,title,text) if d.channel=='email' else send_sms(d.to_address,text)

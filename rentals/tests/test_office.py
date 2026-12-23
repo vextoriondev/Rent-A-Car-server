@@ -151,23 +151,27 @@ class Operations(Base):
         self.assertFalse(self.p.mail or self.p.sms)
         self.assertTrue(all('switched off' in n.reason for n in self.rows().values()))
 
-    @override_settings(EMAIL_FROM_ADDRESS='office-test@gmail.com', GMAIL_APP_PASSWORD='test-only', GMAIL_SMTP_PORT=465)
+    @override_settings(EMAIL_FROM_ADDRESS='office-test@gmail.com', GMAIL_CLIENT_ID='client',
+                       GMAIL_CLIENT_SECRET='secret', GMAIL_REFRESH_TOKEN='offline')
     def test_employee_and_garage_gmail_transport(self):
+        from base64 import urlsafe_b64decode
+        from email import message_from_bytes
+        import json
         from unittest.mock import patch
         from ..services import email_resend, finnotify
         from .test_finnotify import ADMIN_MAIL, ADMIN_SMS, GRG
-        with patch.object(finnotify, 'send_email', email_resend.send_email), \
-                patch.object(email_resend.smtplib, 'SMTP_SSL') as smtp:
+        with (patch.object(finnotify, 'send_email', email_resend.send_email),
+              patch.object(email_resend, '_access', return_value='access'),
+              patch.object(email_resend, '_google_post', side_effect=[{'id': str(i)} for i in range(4)]) as api):
             self.entry('bonus')
             self.entry('increase', path=f'/office/garage/{self.garage.pk}')
             self.assertCountEqual(self.p.sms_to(), [ADMIN_SMS, '8801711000008', ADMIN_SMS, GRG])
-            calls = smtp.return_value.send_message.call_args_list
-            self.assertCountEqual([c.kwargs['to_addrs'][0] for c in calls],
-                                  [ADMIN_MAIL, self.person['email'], ADMIN_MAIL, self.garage.email])
-            self.assertEqual(smtp.return_value.login.call_count, 4)
+            recipients = [message_from_bytes(urlsafe_b64decode(json.loads(c.args[1])['raw']))['To']
+                          for c in api.call_args_list]
+            self.assertCountEqual(recipients, [ADMIN_MAIL, self.person['email'], ADMIN_MAIL, self.garage.email])
             for event in FinancialEvent.objects.all():
                 self.assertEqual(event.notifications.filter(
-                    provider='gmail', status='submitted', provider_code='250',
+                    provider='gmail', status='submitted', provider_code='200',
                 ).count(), 2)
 
     def test_employee_rollback_and_worker_replay(self):

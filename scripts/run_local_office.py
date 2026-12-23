@@ -85,7 +85,8 @@ def configure_workspace():
         USE_SQLITE='0', DJANGO_DEBUG='1', DJANGO_ALLOWED_HOSTS='localhost,127.0.0.1',
         PRIVATE_MEDIA_ROOT=str(STATE / 'uploads'), FILE_STORAGE_BACKEND='filesystem',
         NOTICE_DELIVERY='off', SMS_LIVE_ALLOWED='0', ALPHA_SMS_API_KEY='', NOTIFY_ORG_ID='',
-        NOTIFY_ADMIN_PHONE='', NOTIFY_ADMIN_EMAIL='', GMAIL_APP_PASSWORD='', RESEND_API_KEY='',
+        NOTIFY_ADMIN_PHONE='', NOTIFY_ADMIN_EMAIL='', RESEND_API_KEY='',
+        GMAIL_CLIENT_ID='', GMAIL_CLIENT_SECRET='', GMAIL_REFRESH_TOKEN='',
         EMAIL_FROM_ADDRESS='', ALLOW_PUBLIC_REGISTRATION='0',
     )
     import django
@@ -101,7 +102,7 @@ def configure_workspace():
         cursor.execute('SHOW data_directory')
         if not DATA.samefile(cursor.fetchone()[0]):
             raise SystemExit('PostgreSQL is not using the isolated workspace.')
-    if settings.NOTICE_DELIVERY != 'off' or settings.SMS_LIVE_ALLOWED or settings.GMAIL_APP_PASSWORD:
+    if settings.NOTICE_DELIVERY != 'off' or settings.SMS_LIVE_ALLOWED or settings.GMAIL_REFRESH_TOKEN:
         raise SystemExit('External delivery must be disabled.')
     resolve('/api/v1/orgs/1/office/directory/employee')
     settings.LOCAL_OFFICE = True

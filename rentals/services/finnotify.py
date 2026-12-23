@@ -381,7 +381,7 @@ def _finish(row, status, reason='', retryable=False):
 
 
 def _declined(row, error, temporary):
-    # Only confirmed refusals or SMTP errors before DATA can be scheduled again.
+    # Only confirmed refusals or failures before submission can be scheduled again.
     if temporary and row.attempts < 3:
         row.retry_at = timezone.now() + timedelta(seconds=60 * 5 ** (row.attempts - 1))
         row.provider_called_at = None
@@ -462,7 +462,7 @@ def _send_sms(row, ns, cfg):
 
 
 def _send_email(row, ns):
-    if not _reserve(row, 'gmail' if provider_name() == 'Gmail SMTP' else 'resend'):
+    if not _reserve(row, 'gmail' if provider_name() == 'Gmail API' else 'resend'):
         return None
     r = send_email(row.destination, row.subject, row.message, html=row.html, reply_to=ns.email_reply_to, from_name=ns.email_sender_name)
     row.provider_code = r.code
