@@ -354,6 +354,73 @@ class TransactionCoverage(base.Base):
 
 @override_settings(EMAIL_FROM_ADDRESS='sender@gmail.com', GMAIL_APP_PASSWORD='test-only')
 class GmailTests(SimpleTestCase):
+    @override_settings(GMAIL_SMTP_PORT=465)
+    @patch('smtplib.SMTP')
+    @patch('smtplib.SMTP_SSL')
+    def test_alternate_port_still_requires_verified_tls(self, primary, alternate):
+        import ssl
+        primary.side_effect = ssl.SSLCertVerificationError('issuer unavailable')
+        smtp = alternate.return_value
+        smtp.starttls.side_effect = ssl.SSLCertVerificationError('issuer unavailable')
+        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
+        self.assertFalse(result.sent)
+        self.assertIn('certificate', result.error)
+        context = smtp.starttls.call_args.kwargs['context']
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        smtp.login.assert_not_called()
+        smtp.send_message.assert_not_called()
+
+    @override_settings(GMAIL_SMTP_PORT=465)
+    @patch('smtplib.SMTP')
+    @patch('smtplib.SMTP_SSL', side_effect=TimeoutError('do-not-log'))
+    def test_connect_timeout_uses_starttls_once(self, primary, alternate):
+        with self.assertLogs(email_resend.__name__, 'WARNING') as logs:
+            result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
+        self.assertEqual((result.sent, result.code), (True, '250'))
+        self.assertNotIn('do-not-log', str(logs.output))
+        self.assertIn('port=465', str(logs.output))
+        self.assertEqual(alternate.call_args.args, ('smtp.gmail.com', 587))
+        smtp = alternate.return_value
+        self.assertTrue(smtp.starttls.call_args.kwargs['context'].check_hostname)
+        smtp.login.assert_called_once()
+        smtp.send_message.assert_called_once()
+
+    @override_settings(GMAIL_SMTP_PORT=587)
+    @patch('smtplib.SMTP_SSL')
+    @patch('smtplib.SMTP', side_effect=ConnectionRefusedError())
+    def test_starttls_port_unreachable_uses_verified_tls(self, primary, alternate):
+        self.assertTrue(email_resend.send_email('receiver@example.test', 'Notice', 'Text').sent)
+        self.assertTrue(alternate.call_args.kwargs['context'].check_hostname)
+        alternate.return_value.send_message.assert_called_once()
+
+    @override_settings(GMAIL_SMTP_PORT=465)
+    @patch('smtplib.SMTP', side_effect=TimeoutError())
+    @patch('smtplib.SMTP_SSL', side_effect=TimeoutError())
+    def test_both_ports_timeout_before_authentication(self, primary, alternate):
+        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
+        self.assertTrue(result.temporary)
+        self.assertFalse(result.uncertain)
+        self.assertIn('timed out', result.error)
+        self.assertEqual((primary.call_count, alternate.call_count), (1, 1))
+
+    @override_settings(GMAIL_SMTP_PORT=465)
+    @patch('smtplib.SMTP')
+    @patch('smtplib.SMTP_SSL')
+    def test_no_fallback_after_login_or_uncertain_submission(self, primary, alternate):
+        smtp = primary.return_value
+        smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b'private')
+        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
+        self.assertFalse(result.temporary)
+        self.assertEqual(result.code, '535')
+        smtp.login.side_effect = None
+        smtp.send_message.side_effect = TimeoutError()
+        result = email_resend.send_email('receiver@example.test', 'Notice', 'Text')
+        self.assertTrue(result.uncertain)
+        self.assertFalse(result.temporary)
+        smtp.send_message.assert_called_once()
+        alternate.assert_not_called()
+
     @override_settings(GMAIL_SMTP_PORT=587)
     @patch('smtplib.SMTP')
     def test_starttls_before_login(self, connect):

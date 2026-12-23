@@ -1,4 +1,6 @@
 """Financial and legacy email transport. No message bodies or credentials in logs."""
+import logging
+import socket
 import smtplib
 import ssl
 from email.message import EmailMessage
@@ -10,6 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from django.conf import settings
 
+log = logging.getLogger(__name__)
 RESEND_URL = 'https://api.resend.com/emails'
 
 @dataclass
@@ -37,9 +40,48 @@ def configured(org=None):
     return resend_configured()
 
 
+def _connect_gmail(port, context):
+    """Require verified TLS on both Gmail submission ports, before authentication."""
+    if port == 465:
+        return smtplib.SMTP_SSL('smtp.gmail.com', port, timeout=settings.EMAIL_TIMEOUT, context=context)
+    smtp = smtplib.SMTP('smtp.gmail.com', port, timeout=settings.EMAIL_TIMEOUT)
+    try:
+        smtp.ehlo()
+        smtp.starttls(context=context)
+        return smtp
+    except Exception:
+        smtp.close()
+        raise
+
+
+def _connection_error(exc, stage, port, *, fallback=False):
+    # Raw exceptions and SMTP replies can contain addresses or credentials.
+    code = type(exc).__name__
+    log.warning('Gmail SMTP stage=%s port=%s timeout=%s error=%s errno=%s fallback=%s',
+                stage, port, settings.EMAIL_TIMEOUT, code, getattr(exc, 'errno', None), fallback)
+    if stage == 'submission':
+        return EmailResult(False, 'gmail', error='Gmail connection lost during submission. Acceptance unknown.',
+                           uncertain=True, code=code)
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return EmailResult(False, 'gmail', error='Gmail TLS certificate verification failed.', code=code)
+    if isinstance(exc, socket.gaierror):
+        reason = 'Gmail hostname lookup failed.'
+    elif isinstance(exc, TimeoutError):
+        reason = f'Gmail {stage} timed out on port {port}.'
+    elif isinstance(exc, ConnectionRefusedError):
+        reason = f'Gmail connection refused on port {port}.'
+    elif isinstance(exc, smtplib.SMTPNotSupportedError):
+        return EmailResult(False, 'gmail', error=f'Gmail does not support the required {stage} on port {port}.',
+                           code=code)
+    else:
+        reason = f'Gmail connection interrupted during {stage} on port {port}.'
+    return EmailResult(False, 'gmail', error=reason, temporary=True, code=code)
+
+
 def _gmail(to, subject, text, html, reply_to, sender):
     smtp = None
-    submitted = False
+    port = settings.GMAIL_SMTP_PORT
+    stage = 'connection'
     try:
         mail = EmailMessage()
         mail['From'] = formataddr((sender, settings.EMAIL_FROM_ADDRESS))
@@ -50,16 +92,21 @@ def _gmail(to, subject, text, html, reply_to, sender):
         if html:
             mail.add_alternative(html, subtype='html')
         context = ssl.create_default_context()
-        if settings.GMAIL_SMTP_PORT == 587:
-            smtp = smtplib.SMTP('smtp.gmail.com', 587, timeout=settings.EMAIL_TIMEOUT)
-            smtp.ehlo()
-            smtp.starttls(context=context)
-        elif settings.GMAIL_SMTP_PORT == 465:
-            smtp = smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=settings.EMAIL_TIMEOUT, context=context)
-        else:
+        if port not in (465, 587):
             return EmailResult(False, 'gmail', error='Gmail requires port 465 or 587.')
+        try:
+            smtp = _connect_gmail(port, context)
+        except (smtplib.SMTPNotSupportedError, smtplib.SMTPResponseException):
+            raise
+        except OSError as exc:
+            # No login or submission yet. The alternate must independently pass
+            # TLS hostname and certificate validation with the same trust policy.
+            _connection_error(exc, stage, port, fallback=True)
+            port = 587 if port == 465 else 465
+            smtp = _connect_gmail(port, context)
+        stage = 'authentication'
         smtp.login(settings.EMAIL_FROM_ADDRESS, settings.GMAIL_APP_PASSWORD)
-        submitted = True
+        stage = 'submission'
         smtp.send_message(mail, from_addr=settings.EMAIL_FROM_ADDRESS, to_addrs=[to])
         return EmailResult(True, 'gmail', str(mail['Message-ID']), code='250')
     except smtplib.SMTPAuthenticationError as exc:
@@ -67,8 +114,8 @@ def _gmail(to, subject, text, html, reply_to, sender):
     except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException) as exc:
         code = next(iter(exc.recipients.values()))[0] if isinstance(exc, smtplib.SMTPRecipientsRefused) else exc.smtp_code
         return EmailResult(False, 'gmail', error=f'Gmail declined the message (SMTP {code}).', temporary=400 <= code < 500, code=str(code))
-    except (OSError, smtplib.SMTPException):
-        return EmailResult(False, 'gmail', error='Gmail connection interrupted.', uncertain=submitted, temporary=not submitted)
+    except OSError as exc:
+        return _connection_error(exc, stage, port)
     except ValueError:
         return EmailResult(False, 'gmail', error='Invalid email headers.')
     finally:
