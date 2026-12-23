@@ -27,7 +27,7 @@ from django.utils import timezone
 from ..models import (AccountTransaction, CompanyProfile, FinancialEvent, FinancialNotification as N, NotifySequence, NotifySettings, SmsConfig)
 from ..models.sms import HARD_REQUEST_CAP
 from . import fin_templates as T
-from . import sms_alpha
+from . import sms_alpha, sms_usage
 from .email_resend import configured, send_email, provider_name
 
 log = logging.getLogger(__name__)
@@ -458,7 +458,9 @@ def _send_sms(row, ns, cfg):
     if result['error']:
         return _declined(row, result['error'], result.get('temporary', False))
     row.provider_id, row.submitted_at = result['request_id'][:120], timezone.now()
-    return _finish(row, N.Status.SUBMITTED)
+    status = _finish(row, N.Status.SUBMITTED)
+    sms_usage.record(cfg, row.provider_id, row.submitted_at, row.message, row.segments)
+    return status
 
 
 def _send_email(row, ns):

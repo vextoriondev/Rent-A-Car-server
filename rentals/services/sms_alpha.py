@@ -20,6 +20,7 @@ from django.conf import settings
 from django.db.models import F, Q
 from django.utils import timezone
 from ..models import SmsConfig, SmsLog
+from . import sms_usage
 from ..models.sms import HARD_REQUEST_CAP
 
 log = logging.getLogger(__name__)
@@ -210,6 +211,7 @@ def check_connection(org, user=None) -> dict:
     if not err and isinstance(data, dict) and isinstance(data.get('data'), dict):
         cfg.last_balance = str(data['data'].get('balance', ''))[:30]
     cfg.save(update_fields=['last_check_at', 'last_check_ok', 'last_check_msg', 'last_balance'])
+    sms_usage.verified_check(cfg, key)
     return view(cfg)
 
 
@@ -248,6 +250,8 @@ def _submit(row, cfg, to, key, capped):
         rid = (data.get('data') or {}).get('request_id') if isinstance(data.get('data'), dict) else None
         row.state, row.request_id = SmsLog.State.SUBMITTED, str(rid or '')
     row.save()
+    if row.state == SmsLog.State.SUBMITTED:
+        sms_usage.record(cfg, row.request_id, timezone.now(), row.message)
     return row
 
 
@@ -339,7 +343,10 @@ def delivery_report(org, request_id, destination):
     err = _failure(data, status, terr)
     if err:
         return 'unknown', '', err
-    return _recipient_status(data.get('data') or {}, request_id, destination)
+    state, raw, reason = _recipient_status(data.get('data') or {}, request_id, destination)
+    if not reason:
+        sms_usage.reported(org, request_id, data['data'], state)
+    return state, raw, reason
 
 
 # ── delivery report (read-only, not counted as an SMS request) ──────────────
@@ -362,6 +369,7 @@ def refresh_delivery(row: SmsLog) -> SmsLog:
         row.delivery_checked_at = timezone.now()
         row.save(update_fields=['delivery_checked_at'])
         return row
+    sms_usage.reported(row.organization, row.request_id, data['data'], state)
     row.delivery_state, row.delivery_raw = state, raw_status
     row.save(update_fields=['delivery_state', 'delivery_raw', 'delivery_checked_at'])
     return row

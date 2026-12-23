@@ -79,3 +79,26 @@ class SmsLog(models.Model):
             # or a concurrent double submit can never produce a second SMS
             models.UniqueConstraint(fields=['dedupe_key'], condition=~Q(dedupe_key=''), name='sms_one_per_event_key'),
         ]
+
+
+class SmsCharge(models.Model):
+    """One accepted Alpha request. Never infer a past price from today's configuration."""
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE)
+    request_id = models.CharField(max_length=120)
+    accepted_at = models.DateTimeField()
+    segments = models.PositiveIntegerField()
+    masked = models.BooleanField()
+    rate = models.DecimalField(max_digits=10, decimal_places=4)
+    actual_cost = models.DecimalField(max_digits=14, decimal_places=4, null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['organization', 'request_id'], name='alpha_org_request')]
+        indexes = [models.Index(fields=['organization', 'accepted_at'])]
+
+
+class SmsBalance(models.Model):
+    """Last verified balance for this workspace and provider key, independent of failed checks."""
+    organization = models.OneToOneField(Organization, on_delete=models.CASCADE)
+    key_fingerprint = models.CharField(max_length=64)
+    verified_at = models.DateTimeField()
+    amount = models.DecimalField(max_digits=18, decimal_places=4)

@@ -36,7 +36,7 @@ from ..services.tasin import (
 )
 from ..services import trips
 from ..services import finance as fin
-from ..services import sms_alpha, finnotify, fin_events
+from ..services import sms_alpha, sms_usage, finnotify, fin_events
 from ..services.audit import audit
 from ..models import SmsLog
 from ..services.files.attachments import profile_map, NO_PHOTO
@@ -2311,6 +2311,11 @@ class SmsConfigIn(Schema):
 @router.get('/orgs/{org_id}/tasin-settings/sms')
 def get_sms_config(request, org_id: int):
     return sms_alpha.view(sms_alpha.get_config(_get_org(request, org_id)))
+
+
+@router.get('/orgs/{org_id}/tasin-settings/sms/usage')
+def get_sms_usage(request, org_id: int, refresh: bool = False):
+    return sms_usage.statistics(_get_org(request, org_id), refresh)
 
 
 @router.put('/orgs/{org_id}/tasin-settings/sms')
